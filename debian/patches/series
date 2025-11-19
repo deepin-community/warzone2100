@@ -4,3 +4,4 @@ redefinition-FTBFS.patch
 fromjson.patch
 wkhtmltopdf.patch
 datadir.patch
+fix-gcc-12-werror.diff
