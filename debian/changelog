@@ -1,3 +1,9 @@
+warzone2100 (4.2.7-1deepin1) UNRELEASED; urgency=medium
+
+  * fix: gcc-12 giving false-positive warnings preventing build
+
+ -- sisungo <sisungo@icloud.com>  Wed, 19 Nov 2025 17:40:02 +0800
+
 warzone2100 (4.2.7-1) UNRELEASED; urgency=medium
 
   * update
