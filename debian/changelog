@@ -1,8 +1,148 @@
-warzone2100 (4.2.7-1) UNRELEASED; urgency=medium
+warzone2100 (4.6.1-1) unstable; urgency=medium
 
-  * update
+  * New upstream, lots of bug fixes and tweaks, builds with GCC15 and cmake4
+    Closes: #1098083 #1113627
+  * Build-depend on gpu-basis-universal
 
- -- Debian Games Team <pkg-games-devel@lists.alioth.debian.org>  Thu, 26 May 2022 10:48:13 +0800
+ -- Russell Coker <russell@coker.com.au>  Wed, 15 Oct 2025 13:27:04 +1100
+
+warzone2100 (4.5.5deb-1) unstable; urgency=medium
+
+  * Created a new orig.tar.xz to deal with Lintian error
+
+ -- Russell Coker <russell@coker.com.au>  Tue, 21 Jan 2025 21:23:08 +1100
+
+warzone2100 (4.5.5-1) unstable; urgency=medium
+
+  * New upstream version, bug fixes, in-game options button, amd high quality
+    water.
+  * Changed wrapper to support pipewire sockets
+  * Changed build-depends from pkg-config to pkgconf
+  * Change the lintian format for the ftp master scripts
+
+ -- Russell Coker <russell@coker.com.au>  Sun, 19 Jan 2025 16:00:25 +1100
+
+warzone2100 (4.5.3-1) unstable; urgency=medium
+
+  * New upstream version, mostly bug fixes
+  * Rename lintian overrides file to try and make it work
+
+ -- Russell Coker <russell@coker.com.au>  Sun, 20 Oct 2024 12:29:42 +1100
+
+warzone2100 (4.5.2-1) unstable; urgency=medium
+
+  * New upstream version, mostly bug fixes
+
+ -- Russell Coker <russell@coker.com.au>  Mon, 26 Aug 2024 22:55:13 +1000
+
+warzone2100 (4.5.1-1) unstable; urgency=medium
+
+  * New upstream version, bug fixes and tweaks.
+  * Fixed lintian issues.
+
+ -- Russell Coker <russell@coker.com.au>  Wed, 31 Jul 2024 17:38:47 +1000
+
+warzone2100 (4.5.0-1) unstable; urgency=medium
+
+  * New upstream release that compiles with GCC 14 Closes: #1075631
+  * Two new campaigns
+  * Trees look nicer!
+  * Added lintian override for license-problem-json-evil because we aren't
+    building with Discord support and therefore
+    3rdparty/discord-rpc/thirdparty/rapidjson/license.txt is not relevant.
+    If in future we add Discord support we should Build-Depend on
+    rapidjson-dev.
+  * Change build-depends from libfreetype6-dev to libfreetype-dev
+  * Made override_dh_clean call dh_clean
+  * Removed many obsolete entries from debian/copyright
+
+ -- Russell Coker <russell@coker.com.au>  Sun, 07 Jul 2024 16:00:29 +1000
+
+warzone2100 (4.4.2-1) unstable; urgency=medium
+
+  * new upstream release lots of bug fixes
+  * Use Bubblewrap by default, run warzone2100.real for the non-wrapped version
+
+ -- Russell Coker <russell@coker.com.au>  Fri, 29 Dec 2023 15:05:34 +1100
+
+warzone2100 (4.4.0-1) unstable; urgency=medium
+
+  * new upstream release
+    Removed the patch to stop SEGV as that's now upstream
+    Fixed the FTBFS on Unstable GCC Closes: #1054703
+
+ -- Russell Coker <russell@coker.com.au>  Tue, 07 Nov 2023 13:14:00 +1100
+
+warzone2100 (4.3.5-2) unstable; urgency=medium
+
+  * Fix FTCBFS: (Closes: #1022987)
+    + Let dh_auto_configure pass cross flags to cmake.
+    + Disable -Wdate-time as it breaks the build with -Werror.
+    Thanks Helmut Grohne <helmut@subdivi.de>
+  * Removed Paul Wise from Uploaders
+  * Removed the old version of flex from build-depends as we don't even test
+    with that, now requires only the new version.
+  * Added a patch to stop a SEGV if it can't execute which via popen.  Patch
+    has been accepted upstream so will remove in a future release.
+
+ -- Russell Coker <russell@coker.com.au>  Tue, 01 Aug 2023 18:55:29 +1000
+
+warzone2100 (4.3.5-1) unstable; urgency=medium
+
+  * Removed patch k_mem_alloc-Ignore-Wcast-align-on-GCC-on-all-archit as it's
+    been included upstream.
+  * Take new upstream version, closes: #1037028
+
+ -- Russell Coker <russell@coker.com.au>  Fri, 23 Jun 2023 17:04:01 +1000
+
+warzone2100 (4.3.3-3) unstable; urgency=medium
+
+  * Team upload.
+  * debian/*.{substvars,stamp,debhelper}: Dropped, they shall not
+    exist in packaging dir.
+  * debian/control: Bump Standards-Version to 4.6.2.
+  
+  [ Adrian Bunk ]
+  * debian/rules: Update -latomic workaround for more architectures.
+  * debian/patches/0001: Add patch for Wcast-align build errors.
+    (Closes: #1028440)
+
+ -- Boyuan Yang <byang@debian.org>  Thu, 12 Jan 2023 12:28:45 -0500
+
+warzone2100 (4.3.3-2) unstable; urgency=medium
+
+  * Added build-depends on libopus-dev Closes: #1028249
+  * Added build-depends on libshaderc-dev and glslc to add Vulkan
+    Closes: #1027722
+  * Changed the datadir patch to have priority 5 to allow mods to work,
+    addressed an issue mentioned in bug 1000302 but doesn't fix it
+  * Removed the debian/clean entries for LEXX generated files because we
+    can't regenerate them at this time, see bug 1000301
+    This means you can run dpkg-buildpackage twice without a strange LEXX
+    related build failure
+
+ -- Russell Coker <russell@coker.com.au>  Mon, 09 Jan 2023 21:43:32 +1100
+
+warzone2100 (4.3.3-1) unstable; urgency=medium
+
+  * New upstream.
+  * Upstream includes the patch 0007-Temporarily-disable-Wnull-dereference-on-GCC-12.patch
+  * Lots of upstream changes.
+  * Builds without errors, closes: #1027650
+
+ -- Russell Coker <russell@coker.com.au>  Sun, 08 Jan 2023 21:44:09 +1100
+
+warzone2100 (4.2.7-2) unstable; urgency=medium
+
+  * Team upload.
+  * debian/*: Drop *.{debhelper,substvars} and build-stamp.
+    They should not appear in packaging repo.
+  * debian/compat: Dropped, use debhelper-comapt instead.
+  * debian/patches/backport-gcc-12/: Add upstream temp patch to
+    silence gcc 12 warnings. (Closes: #1013065)
+  * debian/rules: Add -latomic for riscv64 to prevent FTBFS.
+
+ -- Boyuan Yang <byang@debian.org>  Sat, 30 Jul 2022 11:28:56 -0400
 
 warzone2100 (4.2.7-1) unstable; urgency=medium
 

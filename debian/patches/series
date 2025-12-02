@@ -1,6 +1,5 @@
-use-system-libraries.patch
 fix-yacc.patch
 redefinition-FTBFS.patch
-fromjson.patch
 wkhtmltopdf.patch
 datadir.patch
+backport-gcc-12/0008-cheat.cpp-Silence-GCC-12-warning.patch

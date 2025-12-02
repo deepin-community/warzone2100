@@ -1,0 +1,36 @@
+From: past-due <30942300+past-due@users.noreply.github.com>
+Date: Fri, 13 May 2022 16:45:21 -0400
+Subject: cheat.cpp: Silence GCC 12 warning
+
+Bug-Debian: https://bugs.debian.org/1013065
+---
+ src/cheat.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+Index: warzone2100-4.5.0/src/cheat.cpp
+===================================================================
+--- warzone2100-4.5.0.orig/src/cheat.cpp
++++ warzone2100-4.5.0/src/cheat.cpp
+@@ -196,6 +196,11 @@ void sendProcessDebugMappings(bool val)
+ # pragma GCC diagnostic ignored "-Warray-bounds"
+ #endif
+ 
++#if !defined(__clang__) && defined(__GNUC__) && (12 <= __GNUC__)
++# pragma GCC diagnostic push
++# pragma GCC diagnostic ignored "-Warray-bounds"
++#endif
++
+ static std::string getWantedDebugMappingStatuses(const DebugInputManager& dbgInputManager, bool bStatus)
+ {
+ 	char ret[MAX_PLAYERS + 1] = "\0";
+@@ -214,6 +219,10 @@ static std::string getWantedDebugMapping
+ 
+ #if !defined(__clang__) && defined(__GNUC__) && (12 <= __GNUC__)
+ # pragma GCC diagnostic pop
++#endif
++
++#if !defined(__clang__) && defined(__GNUC__) && (12 <= __GNUC__)
++# pragma GCC diagnostic pop
+ #endif
+ 
+ void recvProcessDebugMappings(NETQUEUE queue)
