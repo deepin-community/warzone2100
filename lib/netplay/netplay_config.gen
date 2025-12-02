@@ -8,6 +8,6 @@
  ************************************************************************************
 **/
 static uint32_t NETCODE_VERSION_MAJOR = 0x4000;
-static uint32_t NETCODE_VERSION_MINOR = 72;
+static uint32_t NETCODE_VERSION_MINOR = 99;
 
 #endif

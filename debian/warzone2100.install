@@ -1,4 +1,6 @@
-usr/games
+#!/usr/bin/dh-exec
+usr/games/warzone2100 => usr/games/warzone2100.real
+debian/warz.wrap => usr/games/warzone2100
 usr/share/applications
 usr/share/icons
 usr/share/man

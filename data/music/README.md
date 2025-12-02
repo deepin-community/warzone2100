@@ -1,6 +1,8 @@
 Warzone 2100 Data - music
 ----------------------------
 
+(Opus format, for Warzone 2100 4.3+)
+
 ### Parent repo: https://github.com/Warzone2100/warzone2100
 
 See:

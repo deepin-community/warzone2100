@@ -48,6 +48,7 @@
 #include "input/manager.h"
 #include "advvis.h"
 #include "atmos.h"
+#include "campaigninfo.h"
 #include "challenge.h"
 #include "cmddroid.h"
 #include "configuration.h"
@@ -58,6 +59,7 @@
 #include "display3d.h"
 #include "edit3d.h"
 #include "effects.h"
+#include "formation.h"
 #include "fpath.h"
 #include "frend.h"
 #include "frontend.h"
@@ -97,6 +99,13 @@
 #include "spectatorwidgets.h"
 #include "seqdisp.h"
 #include "version.h"
+#include "hci/teamstrategy.h"
+#include "screens/guidescreen.h"
+#include "titleui/widgets/gamebrowserform.h"
+#include "wzapi.h"
+
+#include "wzphysfszipioprovider.h"
+#include <wzmaplib/map_package.h>
 
 #include <algorithm>
 #include <unordered_map>
@@ -111,11 +120,13 @@ char fileLoadBuffer[FILE_LOAD_BUFFER_SIZE];
 
 IMAGEFILE *FrontImages;
 
-static wzSearchPath *searchPathRegistry = nullptr;
+static std::vector<std::unique_ptr<wzSearchPath>> searchPathRegistry;
+static std::vector<std::string> searchPathMountErrors;
 
 static std::string inMemoryMapVirtualFilenameUID;
-static std::vector<uint8_t> inMemoryMapArchiveData;
-static size_t inMemoryMapArchiveMounted = 0;
+static std::shared_ptr<WzMapZipIO> inMemoryMapArchive;
+
+static optional<std::vector<TerrainShaderQuality>> cachedAvailableTerrainShaderQualityTextures;
 
 struct WZmapInfo
 {
@@ -133,16 +144,6 @@ typedef std::string MapName;
 typedef std::unordered_map<MapName, WZmapInfo> WZMapInfo_Map;
 WZMapInfo_Map WZ_Maps;
 
-enum MODS_PATHS: size_t
-{
-	MODS_MUSIC,
-	MODS_GLOBAL,
-	MODS_AUTOLOAD,
-	MODS_CAMPAIGN,
-	MODS_MULTIPLAY,
-	MODS_PATHS_MAX
-};
-
 static std::string getFullModPath(MODS_PATHS type)
 {
 	switch (type)
@@ -154,7 +155,8 @@ static std::string getFullModPath(MODS_PATHS type)
 		case MODS_AUTOLOAD:
 			return version_getVersionedModsFolderPath("autoload");
 		case MODS_CAMPAIGN:
-			return version_getVersionedModsFolderPath("campaign");
+			// With the new campaign mod packaging format, we no longer need a versioned path (as the mods contain version compatibility info)
+			return "mods/campaign";
 		case MODS_MULTIPLAY:
 			return version_getVersionedModsFolderPath("multiplay");
 		case MODS_PATHS_MAX:
@@ -173,7 +175,7 @@ static std::array<std::string, MODS_PATHS_MAX> buildFullModsPaths()
 	return result;
 }
 
-static const char* versionedModsPath(MODS_PATHS type)
+const char* versionedModsPath(MODS_PATHS type)
 {
 	static std::array<std::string, MODS_PATHS_MAX> cachedFullModsPaths = buildFullModsPaths();
 	return cachedFullModsPaths[type].c_str();
@@ -186,7 +188,6 @@ static const char* versionedModsPath(MODS_PATHS type)
 static bool InitialiseGlobals()
 {
 	frontendInitVars();	// Initialise frontend globals and statics.
-	statsInitVars();
 	structureInitVars();
 	if (!messageInitVars())
 	{
@@ -234,24 +235,31 @@ bool loadLevFile(const std::string& filename, searchPathMode pathMode, bool igno
 	return true;
 }
 
+bool loadLevFile_JSON(const std::string& mountPoint, const std::string& filename, searchPathMode pathMode, char const *realFileName)
+{
+	if (realFileName == nullptr)
+	{
+		debug(LOG_WZ, "Loading lev file: \"%s\", builtin\n", filename.c_str());
+	}
+	else
+	{
+		debug(LOG_WZ, "Loading lev file: \"%s\" from \"%s\"\n", filename.c_str(), realFileName);
+	}
+
+	if (!levParse_JSON(mountPoint, filename, pathMode, realFileName))
+	{
+		debug(LOG_ERROR, "Failed to load: %s\n", filename.c_str());
+		return false;
+	}
+
+	return true;
+}
+
 
 static void cleanSearchPath()
 {
-	wzSearchPath *curSearchPath = searchPathRegistry, * tmpSearchPath = nullptr;
-
-	// Start at the lowest priority
-	while (curSearchPath->lowerPriority)
-	{
-		curSearchPath = curSearchPath->lowerPriority;
-	}
-
-	while (curSearchPath)
-	{
-		tmpSearchPath = curSearchPath->higherPriority;
-		free(curSearchPath);
-		curSearchPath = tmpSearchPath;
-	}
-	searchPathRegistry = nullptr;
+	searchPathRegistry.clear();
+	cachedAvailableTerrainShaderQualityTextures.reset();
 }
 
 
@@ -259,55 +267,44 @@ static void cleanSearchPath()
  * Register searchPath above the path with next lower priority
  * For information about what can be a search path, refer to PhysFS documentation
  */
-void registerSearchPath(const char path[], unsigned int priority)
+void registerSearchPath(const std::string& newPath, unsigned int priority)
 {
-	wzSearchPath *curSearchPath = searchPathRegistry, * tmpSearchPath = nullptr;
-
-	tmpSearchPath = (wzSearchPath *)malloc(sizeof(*tmpSearchPath));
-	sstrcpy(tmpSearchPath->path, path);
-	if (path[strlen(path) - 1] != *PHYSFS_getDirSeparator())
+	ASSERT_OR_RETURN(, !newPath.empty(), "Calling registerSearchPath with empty path, priority %u", priority);
+	std::unique_ptr<wzSearchPath> tmpSearchPath = std::make_unique<wzSearchPath>();
+	tmpSearchPath->path = newPath;
+	if (!strEndsWith(tmpSearchPath->path, PHYSFS_getDirSeparator()))
 	{
-		sstrcat(tmpSearchPath->path, PHYSFS_getDirSeparator());
+		tmpSearchPath->path += PHYSFS_getDirSeparator();
 	}
 	tmpSearchPath->priority = priority;
 
-	debug(LOG_WZ, "registerSearchPath: Registering %s at priority %i", path, priority);
-	if (!curSearchPath)
+	debug(LOG_WZ, "registerSearchPath: Registering %s at priority %i", newPath.c_str(), priority);
+
+	// insert in sorted order
+	auto insert_pos = std::upper_bound(searchPathRegistry.begin(), searchPathRegistry.end(), tmpSearchPath, [](const std::unique_ptr<wzSearchPath>& a, const std::unique_ptr<wzSearchPath>& b) {
+		return a->priority < b->priority;
+	});
+	searchPathRegistry.insert(insert_pos, std::move(tmpSearchPath));
+
+	cachedAvailableTerrainShaderQualityTextures.reset();
+}
+
+void unregisterSearchPath(const std::string& path)
+{
+	for (auto it = searchPathRegistry.begin(); it != searchPathRegistry.end(); )
 	{
-		searchPathRegistry = tmpSearchPath;
-		searchPathRegistry->lowerPriority = nullptr;
-		searchPathRegistry->higherPriority = nullptr;
-		return;
+		const auto& curSearchPath = *it;
+		if (curSearchPath && (curSearchPath->path.compare(path) == 0))
+		{
+			// ignore this notification - remove from the list
+			it = searchPathRegistry.erase(it);
+			continue;
+		}
+
+		++it;
 	}
 
-	while (curSearchPath->higherPriority && priority > curSearchPath->priority)
-	{
-		curSearchPath = curSearchPath->higherPriority;
-	}
-	while (curSearchPath->lowerPriority && priority < curSearchPath->priority)
-	{
-		curSearchPath = curSearchPath->lowerPriority;
-	}
-
-	if (priority < curSearchPath->priority)
-	{
-		tmpSearchPath->lowerPriority = curSearchPath->lowerPriority;
-		tmpSearchPath->higherPriority = curSearchPath;
-	}
-	else
-	{
-		tmpSearchPath->lowerPriority = curSearchPath;
-		tmpSearchPath->higherPriority = curSearchPath->higherPriority;
-	}
-
-	if (tmpSearchPath->lowerPriority)
-	{
-		tmpSearchPath->lowerPriority->higherPriority = tmpSearchPath;
-	}
-	if (tmpSearchPath->higherPriority)
-	{
-		tmpSearchPath->higherPriority->lowerPriority = tmpSearchPath;
-	}
+	cachedAvailableTerrainShaderQualityTextures.reset();
 }
 
 std::list<std::string> getPhysFSSearchPathsAsStr()
@@ -324,6 +321,38 @@ std::list<std::string> getPhysFSSearchPathsAsStr()
 	}
 	PHYSFS_freeList(list);
 	return results;
+}
+
+void debugOutputSearchPaths()
+{
+	debug(LOG_INFO, "Search path registry:");
+	size_t idx = 0;
+	for (const auto& curSearchPath : searchPathRegistry)
+	{
+		debug(LOG_INFO, "- [%zu] [priority: %u]: %s", idx, curSearchPath->priority, curSearchPath->path.c_str());
+		++idx;
+	}
+	debug(LOG_INFO, "Enumerated search paths:");
+	auto searchPaths = getPhysFSSearchPathsAsStr();
+	idx = 0;
+	for (const auto& curSearchPath : searchPaths)
+	{
+		debug(LOG_INFO, "- [%zu]: %s", idx,  curSearchPath.c_str());
+		++idx;
+	}
+}
+
+void debugOutputSearchPathMountErrors()
+{
+	if (searchPathMountErrors.empty())
+	{
+		return;
+	}
+	debug(LOG_INFO, "Search path mount errors:");
+	for (const auto& errorStr : searchPathMountErrors)
+	{
+		debug(LOG_INFO, "%s", errorStr.c_str());
+	}
 }
 
 static void clearAllPhysFSSearchPaths()
@@ -366,19 +395,162 @@ static void clearAllPhysFSSearchPaths()
 
 static void clearInMemoryMapFile(void *pData)
 {
-	ASSERT_OR_RETURN(, !inMemoryMapArchiveData.empty(), "Already freed??");
-	ASSERT_OR_RETURN(, inMemoryMapArchiveData.data() == pData, "Unexpected pointer received?");
+	ASSERT_OR_RETURN(, inMemoryMapArchive != nullptr, "Already freed??");
+	ASSERT_OR_RETURN(, inMemoryMapArchive.get() == pData, "Unexpected pointer received?");
 	if (!inMemoryMapVirtualFilenameUID.empty())
 	{
 		levRemoveDataSetByRealFileName(inMemoryMapVirtualFilenameUID.c_str(), nullptr);
 		WZ_Maps.erase(inMemoryMapVirtualFilenameUID);
 	}
 	inMemoryMapVirtualFilenameUID.clear();
-	inMemoryMapArchiveData.clear();
-	if (inMemoryMapArchiveMounted > 0)
+	inMemoryMapArchive.reset();
+}
+
+static bool WZ_PHYSFS_MountSearchPathWrapper(const char *newDir, const char *mountPoint, int appendToPath)
+{
+	ASSERT_OR_RETURN(false, newDir != nullptr, "Null newDir");
+	if (PHYSFS_mount(newDir, mountPoint, appendToPath) != 0)
 	{
-		--inMemoryMapArchiveMounted;
+		return true;
 	}
+	else
+	{
+		// mount failed
+		auto errorCode = PHYSFS_getLastErrorCode();
+		if (errorCode != PHYSFS_ERR_NOT_FOUND)
+		{
+			const char* errorStr = PHYSFS_getErrorByCode(errorCode);
+			searchPathMountErrors.push_back(astringf("Failed to mount \"%s\" @ \"%s\": %s", newDir, (mountPoint) ? mountPoint : "/", (errorStr) ? errorStr : "<no details available?>"));
+		}
+		return false;
+	}
+}
+
+struct RebuildSearchPathCommand
+{
+	searchPathMode mode = mod_clean;
+	bool force = false;
+	TerrainShaderQuality lastTerrainShaderQuality = TerrainShaderQuality::MEDIUM;
+};
+
+static RebuildSearchPathCommand lastCommand;
+
+bool rebuildExistingSearchPathWithGraphicsOptionChange()
+{
+	return rebuildSearchPath(lastCommand.mode, false /* do not force */);
+}
+
+optional<std::string> getTerrainOverrideBaseSourcePath(TerrainShaderQuality quality)
+ {
+	switch (quality)
+	{
+		case TerrainShaderQuality::CLASSIC:
+			return "terrain_overrides/classic";
+		case TerrainShaderQuality::MEDIUM:
+			return nullopt;
+		case TerrainShaderQuality::NORMAL_MAPPING:
+			return "terrain_overrides/high";
+		case TerrainShaderQuality::UNINITIALIZED_PICK_DEFAULT:
+			return nullopt;
+	}
+	return nullopt; // silence compiler warning
+ }
+
+optional<std::string> getCurrentTerrainOverrideBaseSourcePath()
+{
+	return getTerrainOverrideBaseSourcePath(getTerrainShaderQuality());
+}
+
+std::vector<TerrainShaderQuality> getAvailableTerrainShaderQualityTextures()
+{
+	// Cached result, which is invalidated with any calls to: cleanSearchPath / registerSearchPath / unregisterSearchPath
+	if (cachedAvailableTerrainShaderQualityTextures.has_value())
+	{
+		return cachedAvailableTerrainShaderQualityTextures.value();
+	}
+
+	std::vector<TerrainShaderQuality> result;
+	auto allQualities = getAllTerrainShaderQualityOptions();
+
+	auto checkValidTerrainOverridesPath = [](const std::string& terrainOverridesPlatformDependentPath) -> bool {
+		if (PHYSFS_mount(terrainOverridesPlatformDependentPath.c_str(), "WZTerrainOverrideTest", PHYSFS_APPEND) == 0)
+		{
+			return false;
+		}
+
+		// Get the actual mount point for this archive
+		// (Why? Because it could have been mounted *before* this check at a different location, if it's the currently-selected terrain override pack and is present...)
+		const char* mountPoint = PHYSFS_getMountPoint(terrainOverridesPlatformDependentPath.c_str());
+		std::string actualMountPoint = (mountPoint) ? mountPoint : "WZTerrainOverrideTest";
+		if (!strEndsWith(actualMountPoint, "/"))
+		{
+			actualMountPoint += "/";
+		}
+
+		bool validTerrainOverridesPackage = false;
+
+		// Sanity check: For texpages and/or tileset folder(s)
+		std::string checkFolder = actualMountPoint + "texpages";
+		if (WZ_PHYSFS_isDirectory(checkFolder.c_str()))
+		{
+			validTerrainOverridesPackage = true;
+		}
+		checkFolder = actualMountPoint + "tileset";
+		if (!validTerrainOverridesPackage && WZ_PHYSFS_isDirectory(checkFolder.c_str()))
+		{
+			validTerrainOverridesPackage = true;
+		}
+
+		if (!WZ_PHYSFS_unmount(terrainOverridesPlatformDependentPath.c_str()))
+		{
+			debug(LOG_WZ, "* Failed to remove path %s again", terrainOverridesPlatformDependentPath.c_str());
+		}
+
+		return validTerrainOverridesPackage;
+	};
+
+	std::string tmpstr;
+	for (const auto& quality : allQualities)
+	{
+		auto textureOverrideBaseSourcePath = getTerrainOverrideBaseSourcePath(quality);
+		bool foundTexturePack = false;
+		if (textureOverrideBaseSourcePath.has_value())
+		{
+			// Check all search paths for this folder or .wz file
+			for (const auto& curSearchPath : searchPathRegistry)
+			{
+				// Check <path> (folder)
+				tmpstr = curSearchPath->path + textureOverrideBaseSourcePath.value();
+				if (checkValidTerrainOverridesPath(tmpstr))
+				{
+					foundTexturePack = true;
+					break;
+				}
+
+				// Check <path>.wz
+				tmpstr += ".wz";
+				if (checkValidTerrainOverridesPath(tmpstr))
+				{
+					foundTexturePack = true;
+					break;
+				}
+			}
+		}
+		else
+		{
+			// quality doesn’t need a separate texture pack - always available
+			foundTexturePack = true;
+		}
+
+		if (foundTexturePack)
+		{
+			result.push_back(quality);
+		}
+	}
+
+	cachedAvailableTerrainShaderQualityTextures = result;
+
+	return result;
 }
 
 /*!
@@ -387,15 +559,16 @@ static void clearInMemoryMapFile(void *pData)
  * Priority:
  * maps > mods > base > base.wz
  */
-bool rebuildSearchPath(searchPathMode mode, bool force, const char *current_map)
+bool rebuildSearchPath(searchPathMode mode, bool force)
 {
+	std::string tmpstr;
 	static searchPathMode current_mode = mod_clean;
-	static std::string current_current_map;
-	wzSearchPath *curSearchPath = searchPathRegistry;
-	char tmpstr[PATH_MAX] = "\0";
+	auto currentTerrainShaderQuality = getTerrainShaderQuality();
 
-	if (mode != current_mode || (current_map != nullptr ? current_map : "") != current_current_map || force ||
-	    (use_override_mods && override_mod_list != getModList()))
+	if (mode != current_mode
+		|| force
+		|| lastCommand.lastTerrainShaderQuality != currentTerrainShaderQuality
+		|| (use_override_mods && override_mod_list != getModList()))
 	{
 		if (mode != mod_clean)
 		{
@@ -403,13 +576,12 @@ bool rebuildSearchPath(searchPathMode mode, bool force, const char *current_map)
 		}
 
 		current_mode = mode;
-		current_current_map = current_map != nullptr ? current_map : "";
+		lastCommand.mode = mode; // store this separately, so it doesn't get overridden by anything below
+		lastCommand.force = force;
+		lastCommand.lastTerrainShaderQuality = currentTerrainShaderQuality;
 
-		// Start at the lowest priority
-		while (curSearchPath->lowerPriority)
-		{
-			curSearchPath = curSearchPath->lowerPriority;
-		}
+		auto terrainQualityOverrideBasePath = getCurrentTerrainOverrideBaseSourcePath();
+		bool loadedTerrainTextureOverrides = false;
 
 		switch (mode)
 		{
@@ -417,153 +589,121 @@ bool rebuildSearchPath(searchPathMode mode, bool force, const char *current_map)
 			debug(LOG_WZ, "Cleaning up");
 			clearLoadedMods();
 
-			while (curSearchPath)
+			for (const auto& curSearchPath : searchPathRegistry)
 			{
 #ifdef DEBUG
-				debug(LOG_WZ, "Removing [%s] from search path", curSearchPath->path);
+				debug(LOG_WZ, "Removing [%s] from search path", curSearchPath->path.c_str());
 #endif // DEBUG
 				// Remove maps and mods
-				removeSubdirs(curSearchPath->path, "maps");
-				removeSubdirs(curSearchPath->path, versionedModsPath(MODS_MUSIC));
-				removeSubdirs(curSearchPath->path, versionedModsPath(MODS_GLOBAL));
-				removeSubdirs(curSearchPath->path, versionedModsPath(MODS_AUTOLOAD));
-				removeSubdirs(curSearchPath->path, versionedModsPath(MODS_CAMPAIGN));
-				removeSubdirs(curSearchPath->path, versionedModsPath(MODS_MULTIPLAY));
-				removeSubdirs(curSearchPath->path, "mods/downloads"); // not versioned
+				removeSubdirs(curSearchPath->path.c_str(), "maps");
+				removeSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_MUSIC));
+				removeSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_GLOBAL));
+				removeSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_AUTOLOAD));
+				removeSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_CAMPAIGN));
+				removeSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_MULTIPLAY));
+				removeSubdirs(curSearchPath->path.c_str(), "mods/downloads"); // not versioned
 
 				// Remove multiplay patches
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "mp");
-				WZ_PHYSFS_unmount(tmpstr);
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "mp.wz");
-				WZ_PHYSFS_unmount(tmpstr);
+				tmpstr = curSearchPath->path + "mp";
+				WZ_PHYSFS_unmount(tmpstr.c_str());
+				tmpstr = curSearchPath->path + "mp.wz";
+				WZ_PHYSFS_unmount(tmpstr.c_str());
 
 				// Remove plain dir
-				WZ_PHYSFS_unmount(curSearchPath->path);
+				WZ_PHYSFS_unmount(curSearchPath->path.c_str());
 
 				// Remove base files
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "base");
-				WZ_PHYSFS_unmount(tmpstr);
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "base.wz");
-				WZ_PHYSFS_unmount(tmpstr);
+				tmpstr = curSearchPath->path + "base";
+				WZ_PHYSFS_unmount(tmpstr.c_str());
+				tmpstr = curSearchPath->path + "base.wz";
+				WZ_PHYSFS_unmount(tmpstr.c_str());
 
 				// remove video search path as well
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "sequences.wz");
-				WZ_PHYSFS_unmount(tmpstr);
-				curSearchPath = curSearchPath->higherPriority;
+				tmpstr = curSearchPath->path + "sequences.wz";
+				WZ_PHYSFS_unmount(tmpstr.c_str());
 			}
 
 			// This should properly remove all paths, but testing is needed to ensure that all supported versions of PhysFS behave as expected
 			// For now, keep the old code above as well as this new method
 			clearAllPhysFSSearchPaths();
+			searchPathMountErrors.clear();
 			break;
 		case mod_campaign:
 			debug(LOG_WZ, "*** Switching to campaign mods ***");
 			clearLoadedMods();
 
-			while (curSearchPath)
+			for (const auto& curSearchPath : searchPathRegistry)
 			{
 				// make sure videos override included files
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "sequences.wz");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
-				curSearchPath = curSearchPath->higherPriority;
+				tmpstr = curSearchPath->path + "sequences.wz";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
 			}
-			curSearchPath = searchPathRegistry;
-			while (curSearchPath->lowerPriority)
-			{
-				curSearchPath = curSearchPath->lowerPriority;
-			}
-			while (curSearchPath)
+
+			for (const auto& curSearchPath : searchPathRegistry)
 			{
 #ifdef DEBUG
-				debug(LOG_WZ, "Adding [%s] to search path", curSearchPath->path);
+				debug(LOG_WZ, "Adding [%s] to search path", curSearchPath->path.c_str());
 #endif // DEBUG
 				// Add global and campaign mods
-				PHYSFS_mount(curSearchPath->path, NULL, PHYSFS_APPEND);
+				WZ_PHYSFS_MountSearchPathWrapper(curSearchPath->path.c_str(), NULL, PHYSFS_APPEND);
 
-				addSubdirs(curSearchPath->path, versionedModsPath(MODS_MUSIC), PHYSFS_APPEND, nullptr, false);
-				addSubdirs(curSearchPath->path, versionedModsPath(MODS_GLOBAL), PHYSFS_APPEND, use_override_mods ? &override_mods : &global_mods, true);
-				addSubdirs(curSearchPath->path, versionedModsPath(MODS_AUTOLOAD), PHYSFS_APPEND, use_override_mods ? &override_mods : nullptr, true);
-				addSubdirs(curSearchPath->path, versionedModsPath(MODS_CAMPAIGN), PHYSFS_APPEND, use_override_mods ? &override_mods : &campaign_mods, true);
-				if (!WZ_PHYSFS_unmount(curSearchPath->path))
+				addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_MUSIC), PHYSFS_APPEND, nullptr, false);
+				addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_GLOBAL), PHYSFS_APPEND, use_override_mods ? &override_mods : &global_mods, true);
+				addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_AUTOLOAD), PHYSFS_APPEND, use_override_mods ? &override_mods : nullptr, true);
+				addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_CAMPAIGN), PHYSFS_APPEND, use_override_mods ? &override_mods : &campaign_mods, true);
+				if (!WZ_PHYSFS_unmount(curSearchPath->path.c_str()))
 				{
-					debug(LOG_WZ, "* Failed to remove path %s again", curSearchPath->path);
+					debug(LOG_WZ, "* Failed to remove path %s again", curSearchPath->path.c_str());
 				}
 
 				// Add plain dir
-				PHYSFS_mount(curSearchPath->path, NULL, PHYSFS_APPEND);
+				WZ_PHYSFS_MountSearchPathWrapper(curSearchPath->path.c_str(), NULL, PHYSFS_APPEND);
+
+				if (terrainQualityOverrideBasePath.has_value() && !loadedTerrainTextureOverrides)
+				{
+					// Add terrain quality override files
+					tmpstr = curSearchPath->path + terrainQualityOverrideBasePath.value();
+					loadedTerrainTextureOverrides = WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND) || loadedTerrainTextureOverrides;
+					tmpstr += ".wz";
+					loadedTerrainTextureOverrides = WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND) || loadedTerrainTextureOverrides;
+					if (loadedTerrainTextureOverrides)
+					{
+						debug(LOG_INFO, "Loaded terrain overrides from: %s", curSearchPath->path.c_str());
+					}
+				}
 
 				// Add base files
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "base");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "base.wz");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
-
-				curSearchPath = curSearchPath->higherPriority;
+				tmpstr = curSearchPath->path + "base";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
+				tmpstr = curSearchPath->path + "base.wz";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
 			}
 			break;
 		case mod_multiplay:
 			debug(LOG_WZ, "*** Switching to multiplay mods ***");
 			clearLoadedMods();
 
-			while (curSearchPath)
+			for (const auto& curSearchPath : searchPathRegistry)
 			{
 				// make sure videos override included files
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "sequences.wz");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
-				curSearchPath = curSearchPath->higherPriority;
+				tmpstr = curSearchPath->path + "sequences.wz";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
 			}
-			// Add the selected map first, for mapmod support
-			if (current_map != nullptr)
-			{
-				if (inMemoryMapVirtualFilenameUID.empty() || current_map != inMemoryMapVirtualFilenameUID)
-				{
-					// mount it as a normal physical map path
-					WzString realPathAndDir = WzString::fromUtf8(PHYSFS_getRealDir(current_map)) + current_map;
-					realPathAndDir.replace("/", PHYSFS_getDirSeparator()); // Windows fix
-					PHYSFS_mount(realPathAndDir.toUtf8().c_str(), NULL, PHYSFS_APPEND);
-				}
-				else if (!inMemoryMapArchiveData.empty())
-				{
-					// mount the in-memory map archive as a virtual file
-					if (PHYSFS_mountMemory_fixed(inMemoryMapArchiveData.data(), inMemoryMapArchiveData.size(), clearInMemoryMapFile, inMemoryMapVirtualFilenameUID.c_str(), NULL, PHYSFS_APPEND) != 0)
-					{
-						inMemoryMapArchiveMounted++;
-					}
-				}
-				else
-				{
-					debug(LOG_ERROR, "Specified virtual map file, but no data?");
-				}
-			}
-			curSearchPath = searchPathRegistry;
-			while (curSearchPath->lowerPriority)
-			{
-				curSearchPath = curSearchPath->lowerPriority;
-			}
-			while (curSearchPath)
+			for (const auto& curSearchPath : searchPathRegistry)
 			{
 #ifdef DEBUG
-				debug(LOG_WZ, "Adding [%s] to search path", curSearchPath->path);
+				debug(LOG_WZ, "Adding [%s] to search path", curSearchPath->path.c_str());
 #endif // DEBUG
 				// Add global and multiplay mods
-				PHYSFS_mount(curSearchPath->path, NULL, PHYSFS_APPEND);
-				addSubdirs(curSearchPath->path, versionedModsPath(MODS_MUSIC), PHYSFS_APPEND, nullptr, false);
+				WZ_PHYSFS_MountSearchPathWrapper(curSearchPath->path.c_str(), NULL, PHYSFS_APPEND);
+				addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_MUSIC), PHYSFS_APPEND, nullptr, false);
 
 				// Only load if we are host or singleplayer (Initial mod load relies on this, too)
 				if (ingame.side == InGameSide::HOST_OR_SINGLEPLAYER || !NetPlay.bComms)
 				{
-					addSubdirs(curSearchPath->path, versionedModsPath(MODS_GLOBAL), PHYSFS_APPEND, use_override_mods ? &override_mods : &global_mods, true);
-					addSubdirs(curSearchPath->path, versionedModsPath(MODS_AUTOLOAD), PHYSFS_APPEND, use_override_mods ? &override_mods : nullptr, true);
-					addSubdirs(curSearchPath->path, versionedModsPath(MODS_MULTIPLAY), PHYSFS_APPEND, use_override_mods ? &override_mods : &multiplay_mods, true);
+					addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_GLOBAL), PHYSFS_APPEND, use_override_mods ? &override_mods : &global_mods, true);
+					addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_AUTOLOAD), PHYSFS_APPEND, use_override_mods ? &override_mods : nullptr, true);
+					addSubdirs(curSearchPath->path.c_str(), versionedModsPath(MODS_MULTIPLAY), PHYSFS_APPEND, use_override_mods ? &override_mods : &multiplay_mods, true);
 				}
 				else
 				{
@@ -571,31 +711,38 @@ bool rebuildSearchPath(searchPathMode mode, bool force, const char *current_map)
 					for (Sha256 &hash : game.modHashes)
 					{
 						hashList = {hash.toString()};
-						addSubdirs(curSearchPath->path, "mods/downloads", PHYSFS_APPEND, &hashList, true); // not versioned
+						addSubdirs(curSearchPath->path.c_str(), "mods/downloads", PHYSFS_APPEND, &hashList, true); // not versioned
 					}
 				}
-				WZ_PHYSFS_unmount(curSearchPath->path);
+				WZ_PHYSFS_unmount(curSearchPath->path.c_str());
 
 				// Add multiplay patches
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "mp");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "mp.wz");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
+				tmpstr = curSearchPath->path + "mp";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
+				tmpstr = curSearchPath->path + "mp.wz";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
 
 				// Add plain dir
-				PHYSFS_mount(curSearchPath->path, NULL, PHYSFS_APPEND);
+				WZ_PHYSFS_MountSearchPathWrapper(curSearchPath->path.c_str(), NULL, PHYSFS_APPEND);
+
+				if (terrainQualityOverrideBasePath.has_value() && !loadedTerrainTextureOverrides)
+				{
+					// Add terrain quality override files
+					tmpstr = curSearchPath->path + terrainQualityOverrideBasePath.value();
+					loadedTerrainTextureOverrides = WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND) || loadedTerrainTextureOverrides;
+					tmpstr += ".wz";
+					loadedTerrainTextureOverrides = WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND) || loadedTerrainTextureOverrides;
+					if (loadedTerrainTextureOverrides)
+					{
+						debug(LOG_INFO, "Loaded terrain overrides from: %s", curSearchPath->path.c_str());
+					}
+				}
 
 				// Add base files
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "base");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
-				sstrcpy(tmpstr, curSearchPath->path);
-				sstrcat(tmpstr, "base.wz");
-				PHYSFS_mount(tmpstr, NULL, PHYSFS_APPEND);
-
-				curSearchPath = curSearchPath->higherPriority;
+				tmpstr = curSearchPath->path + "base";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
+				tmpstr = curSearchPath->path + "base.wz";
+				WZ_PHYSFS_MountSearchPathWrapper(tmpstr.c_str(), NULL, PHYSFS_APPEND);
 			}
 			break;
 		default:
@@ -608,24 +755,30 @@ bool rebuildSearchPath(searchPathMode mode, bool force, const char *current_map)
 			{
 				debug(LOG_POPUP, _("The required mod could not be loaded: %s\n\nWarzone will try to load the game without it."), override_mod_list.c_str());
 			}
-			clearOverrideMods();
-			current_mode = mod_override;
 		}
 
 		// User's home dir must be first so we always see what we write
 		WZ_PHYSFS_unmount(PHYSFS_getWriteDir());
-		PHYSFS_mount(PHYSFS_getWriteDir(), NULL, PHYSFS_PREPEND);
+		WZ_PHYSFS_MountSearchPathWrapper(PHYSFS_getWriteDir(), NULL, PHYSFS_PREPEND);
 
 #ifdef DEBUG
 		printSearchPath();
 #endif // DEBUG
 
+		if (mode != mod_clean)
+		{
+			gfx_api::loadTextureCompressionOverrides(); // reload these as mods may have overridden the file!
+		}
+
+		if (terrainQualityOverrideBasePath.has_value() && (mode == mod_campaign || mode == mod_multiplay))
+		{
+			if (!loadedTerrainTextureOverrides)
+			{
+				debug(LOG_INFO, "Failed to load expected terrain quality overrides: %s", (terrainQualityOverrideBasePath.value().c_str()));
+			}
+		}
+
 		ActivityManager::instance().rebuiltSearchPath();
-	}
-	else if (use_override_mods)
-	{
-		// override mods are already the same as current mods, so no need to do anything
-		clearOverrideMods();
 	}
 	return true;
 }
@@ -659,68 +812,7 @@ static MapFileList listMapFiles()
 		return true; // continue
 	});
 
-	// save our current search path(s)
-	debug(LOG_WZ, "Map search paths:");
-	char **searchPath = PHYSFS_getSearchPath();
-	for (char **i = searchPath; *i != nullptr; i++)
-	{
-		debug(LOG_WZ, "    [%s]", *i);
-		oldSearchPath.push_back(*i);
-		WZ_PHYSFS_unmount(*i);
-	}
-	PHYSFS_freeList(searchPath);
-
-	for (const auto &realFileName : ret)
-	{
-		std::string realFilePathAndName = PHYSFS_getWriteDir() + realFileName.platformDependent;
-		if (PHYSFS_mount(realFilePathAndName.c_str(), NULL, PHYSFS_APPEND))
-		{
-			int unsafe = 0;
-			bool enumSuccess = WZ_PHYSFS_enumerateFiles("multiplay/maps", [&unsafe, &realFilePathAndName](const char *file) -> bool {
-				std::string isDir = std::string("multiplay/maps/") + file;
-				if (WZ_PHYSFS_isDirectory(isDir.c_str()))
-				{
-					return true; // continue;
-				}
-				std::string checkfile = file;
-				debug(LOG_WZ, "checking ... %s", file);
-				if (checkfile.substr(checkfile.find_last_of('.') + 1) == "gam")
-				{
-					if (unsafe++ > 1)
-					{
-						debug(LOG_ERROR, "Map packs are not supported! %s NOT added.", realFilePathAndName.c_str());
-						return false; // break;
-					}
-				}
-				return true; // continue
-			});
-			if (!enumSuccess)
-			{
-				// Failed to enumerate contents - corrupt map archive (ignore it)
-				debug(LOG_ERROR, "Failed to enumerate - ignoring corrupt map file: %s", realFilePathAndName.c_str());
-				unsafe = std::numeric_limits<int>::max() - 1;
-			}
-			if (unsafe < 2)
-			{
-				filtered.push_back(realFileName);
-			}
-			WZ_PHYSFS_unmount(realFilePathAndName.c_str());
-		}
-		else
-		{
-			debug(LOG_POPUP, "Could not mount %s, because: %s.\nPlease delete or move the file specified.", realFilePathAndName.c_str(), WZ_PHYSFS_getLastError());
-		}
-	}
-
-	// restore our search path(s) again
-	for (const auto &restorePaths : oldSearchPath)
-	{
-		PHYSFS_mount(restorePaths.c_str(), NULL, PHYSFS_APPEND);
-	}
-	debug(LOG_WZ, "Search paths restored");
-	printSearchPath();
-
-	return filtered;
+	return ret;
 }
 
 // Map processing
@@ -767,128 +859,17 @@ bool CheckForRandom(char const *mapFile, char const *mapDataFile0)
 	return false;
 }
 
-// Mount the archive under the mountpoint, and enumerate the archive according to lookin
-static inline optional<WZmapInfo> CheckInMap(const char *archive, const std::string& mountpoint, const std::vector<std::string>& lookin_list)
+static inline WZmapInfo CheckInMap(WzMap::MapPackage& mapPackage)
 {
-	bool mapmod = false;
-	bool isRandom = false;
-
-	for (auto lookin_subdir : lookin_list)
-	{
-		std::string lookin = mountpoint;
-		if (!lookin_subdir.empty())
-		{
-			lookin.append("/");
-			lookin.append(lookin_subdir);
-		}
-		bool enumResult = WZ_PHYSFS_enumerateFiles(lookin.c_str(), [&](const char *file) -> bool {
-			std::string checkfile = file;
-			if (WZ_PHYSFS_isDirectory((lookin + "/" + checkfile).c_str()))
-			{
-				if (checkfile.compare("wrf") == 0 || checkfile.compare("stats") == 0 || checkfile.compare("components") == 0
-					|| checkfile.compare("effects") == 0 || checkfile.compare("messages") == 0
-					|| checkfile.compare("audio") == 0 || checkfile.compare("sequenceaudio") == 0 || checkfile.compare("misc") == 0
-					|| checkfile.compare("features") == 0 || checkfile.compare("script") == 0 || checkfile.compare("structs") == 0
-					|| checkfile.compare("tileset") == 0 || checkfile.compare("images") == 0 || checkfile.compare("texpages") == 0
-					|| checkfile.compare("skirmish") == 0 || checkfile.compare("shaders") == 0 || checkfile.compare("fonts") == 0
-					|| checkfile.compare("icons") == 0)
-				{
-					debug(LOG_WZ, "Detected: %s %s" , archive, checkfile.c_str());
-					mapmod = true;
-					return false; // break;
-				}
-			}
-			return true; // continue
-		});
-		if (!enumResult)
-		{
-			// failed to enumerate - just exit out
-			return nullopt;
-		}
-
-		std::string maps = lookin + "/multiplay/maps";
-		enumResult = WZ_PHYSFS_enumerateFiles(maps.c_str(), [&](const char *file) -> bool {
-			if (WZ_PHYSFS_isDirectory((maps + "/" + file).c_str()) && PHYSFS_exists((maps + "/" + file + "/game.js").c_str()))
-			{
-				isRandom = true;
-				return false; // break;
-			}
-			return true; // continue
-		});
-		if (!enumResult)
-		{
-			// failed to enumerate - just exit out
-			return nullopt;
-		}
-	}
-
+	bool mapmod = mapPackage.packageType() == WzMap::MapPackage::MapPackageType::Map_Mod;
+	bool isRandom = mapPackage.isScriptGeneratedMap();
 	return WZmapInfo(mapmod, isRandom);
 }
 
-static std::vector<std::string> map_lookin_list = { "", "multiplay" };
-
-// Process a map that has been mounted in the PhysFS virtual filesystem
-//
-// Verifies the index data, determines attributes, and adds to the level loading system so it can be loaded
-//
-// - archive: Directory or archive added to the path, in platform-dependent notation
-// - realFileName_platformIndependent:
-//     For actual map archives, this is the platform independent unique filename + parent path for the map
-//     For "virtual" map archives this is basically a lookup key that should be unique
-// - mountPoint: Location in the interpolated PhysFS tree that this archive was "mounted" (in platform-independent notation)
-bool processMap(const char* archive, const char* realFileName_platformIndependent, const std::string& mountPoint, bool rejectMapMods = false)
-{
-	auto WZmapInfoResult = CheckInMap(archive, mountPoint, map_lookin_list);
-	if (!WZmapInfoResult.has_value())
-	{
-		// failed to enumerate contents
-		return false;
-	}
-	if (rejectMapMods && WZmapInfoResult.value().isMapMod)
-	{
-		debug(LOG_WZ, "Rejecting map mod: %s", archive);
-		return false;
-	}
-
-	bool containsMap = false;
-	bool enumSuccess = WZ_PHYSFS_enumerateFiles(mountPoint.c_str(), [&](const char *file) -> bool {
-		size_t len = strlen(file);
-		if ((len > 10 && !strcasecmp(file + (len - 10), ".addon.lev"))  // Do not add addon.lev again // <--- Err, what? The code has loaded .addon.lev for a while...
-			|| (len > 13 && !strcasecmp(file + (len - 13), ".xplayers.lev"))) // add support for X player maps using a new name to prevent conflicts.
-		{
-			std::string fullPath = mountPoint + "/" + file;
-			if (loadLevFile(mountPoint + "/" + file, mod_multiplay, true, realFileName_platformIndependent))
-			{
-				containsMap = true;
-				return false; // stop enumerating
-			}
-		}
-		return true; // continue
-	});
-
-	if (!containsMap)
-	{
-		// not sure what this is, but it doesn't seem to contain a map
-		return false;
-	}
-
-	if (!enumSuccess)
-	{
-		// Failed to enumerate contents - corrupt map archive
-		return false;
-	}
-
-	std::string MapName = realFileName_platformIndependent;
-	WZ_Maps.insert(WZMapInfo_Map::value_type(MapName, WZmapInfoResult.value()));
-
-	return true;
-}
-
-#if defined(HAS_PHYSFS_IO_SUPPORT)
 bool setSpecialInMemoryMap(std::vector<uint8_t>&& mapArchiveData)
 {
 	ASSERT_OR_RETURN(false, !mapArchiveData.empty(), "Null map archive data passed?");
-	ASSERT_OR_RETURN(false, inMemoryMapArchiveMounted == 0, "In-memory map archive already mounted");
+	ASSERT_OR_RETURN(false, inMemoryMapArchive == nullptr, "In-memory map archive already set?");
 
 	// calculate a hash for the map data
 	Sha256 mapHash = sha256Sum(mapArchiveData.data(), mapArchiveData.size());
@@ -896,62 +877,130 @@ bool setSpecialInMemoryMap(std::vector<uint8_t>&& mapArchiveData)
 	// generate a new unique filename UID for the in-memory map
 	inMemoryMapVirtualFilenameUID = "<in-memory>::mapArchive::" + mapHash.toString();
 
-	// store the map archive data
-	inMemoryMapArchiveData = std::move(mapArchiveData);
-
-	// try to mount the in-memory archive
-	if (PHYSFS_mountMemory_fixed(inMemoryMapArchiveData.data(), inMemoryMapArchiveData.size(), nullptr, inMemoryMapVirtualFilenameUID.c_str(), "WZMap", PHYSFS_APPEND) == 0)
+	// open the in-memory zip archive
+	std::unique_ptr<std::vector<uint8_t>> pMapArchiveData = std::make_unique<std::vector<uint8_t>>(std::move(mapArchiveData));
+	inMemoryMapArchive = WzMapZipIO::openZipArchiveMemory(std::move(pMapArchiveData), false);
+	if (!inMemoryMapArchive)
 	{
-		// Failed to mount data - corrupt map archive
+		debug(LOG_ERROR, "Failed to mount - corrupt / invalid map archive: %s", inMemoryMapVirtualFilenameUID.c_str());
+		inMemoryMapVirtualFilenameUID.clear();
+		return false;
+	}
+
+	// open the map package
+	auto mapPackage = WzMap::MapPackage::loadPackage("", nullptr, inMemoryMapArchive);
+	if (!mapPackage)
+	{
 		debug(LOG_ERROR, "Failed to mount - corrupt / invalid map file: %s", inMemoryMapVirtualFilenameUID.c_str());
 		inMemoryMapVirtualFilenameUID.clear();
-		inMemoryMapArchiveData.clear();
+		inMemoryMapArchive.reset();
 		return false;
 	}
 
 	// load it into the level-loading system
-	if (!processMap(inMemoryMapVirtualFilenameUID.c_str(), inMemoryMapVirtualFilenameUID.c_str(), "WZMap", true))
+	if (!levAddWzMap(mapPackage->levelDetails(), mod_multiplay, inMemoryMapVirtualFilenameUID.c_str()))
 	{
 		// Failed to enumerate contents - corrupt map archive
 		debug(LOG_ERROR, "Failed to enumerate - corrupt / invalid map file: %s", inMemoryMapVirtualFilenameUID.c_str());
 		inMemoryMapVirtualFilenameUID.clear();
-		inMemoryMapArchiveData.clear();
+		inMemoryMapArchive.reset();
 		return false;
 	}
 
-	if (WZ_PHYSFS_unmount(inMemoryMapVirtualFilenameUID.c_str()) == 0)
-	{
-		debug(LOG_ERROR, "Could not unmount %s, %s", inMemoryMapVirtualFilenameUID.c_str(), WZ_PHYSFS_getLastError());
-	}
+	auto WZmapInfoResult = CheckInMap(*mapPackage);
+	WZ_Maps.insert(WZMapInfo_Map::value_type(inMemoryMapVirtualFilenameUID, WZmapInfoResult));
 
 	// fix-up level hash
 	levSetFileHashByRealFileName(inMemoryMapVirtualFilenameUID.c_str(), mapHash);
 
 	return true;
 }
-#else
-bool setSpecialInMemoryMap(std::vector<uint8_t>&& mapArchiveData)
-{
-	// Sadly, the version of PhysFS used for compilation is too old
-	debug(LOG_INFO, "The version of PhysFS used for compilation is too old, and does not support PHYSFS_Io");
-	return false;
-}
-#endif
 
-bool buildMapList()
+std::shared_ptr<WzMapZipIO> getSpecialInMemoryMapArchive(const std::string& mapName)
+{
+	if (inMemoryMapVirtualFilenameUID.empty())
+	{
+		// no special in-memory map file loaded
+		return nullptr;
+	}
+	ASSERT_OR_RETURN(nullptr, inMemoryMapVirtualFilenameUID == mapName, "mapName (%s) does not match currently-loaded in-memory map: %s", mapName.c_str(), inMemoryMapVirtualFilenameUID.c_str());
+	return inMemoryMapArchive;
+}
+
+bool clearSpecialInMemoryMap()
+{
+	if (inMemoryMapVirtualFilenameUID.empty())
+	{
+		return false;
+	}
+
+	if (inMemoryMapArchive == nullptr)
+	{
+		return false;
+	}
+
+	debug(LOG_INFO, "Clearing in-memory map archive");
+	clearInMemoryMapFile(inMemoryMapArchive.get());
+	return true;
+}
+
+class WzMapLoadDebugLogger : public WzMap::LoggingProtocol
+{
+public:
+	virtual ~WzMapLoadDebugLogger() { }
+	virtual void printLog(WzMap::LoggingProtocol::LogLevel level, const char *function, int line, const char *str) override
+	{
+		code_part logPart = LOG_MAP;
+		switch (level)
+		{
+			case WzMap::LoggingProtocol::LogLevel::Info_Verbose:
+				logPart = LOG_NEVER;
+				break;
+			case WzMap::LoggingProtocol::LogLevel::Info:
+				logPart = LOG_NEVER;
+				break;
+			case WzMap::LoggingProtocol::LogLevel::Warning:
+				logPart = LOG_MAP;
+				break;
+			case WzMap::LoggingProtocol::LogLevel::Error:
+				logPart = (m_logErrors) ? LOG_ERROR : LOG_MAP;
+				break;
+		}
+		if (enabled_debug[logPart])
+		{
+			_debug(line, logPart, function, "%s", str);
+		}
+	}
+	void setLogErrors(bool enabled)
+	{
+		m_logErrors = enabled;
+	}
+private:
+	bool m_logErrors = false;
+};
+
+bool buildMapList(bool campaignOnly)
 {
 	if (!loadLevFile("gamedesc.lev", mod_campaign, false, nullptr))
 	{
 		return false;
 	}
-	loadLevFile("addon.lev", mod_multiplay, false, nullptr);
-	WZ_Maps.clear();
-	if (!inMemoryMapArchiveMounted && !inMemoryMapArchiveData.empty())
+	if (!campaignOnly)
 	{
-		debug(LOG_INFO, "Clearing in-memory map archive (since it isn't currently loaded)");
-		clearInMemoryMapFile(inMemoryMapArchiveData.data());
+		loadLevFile("addon.lev", mod_multiplay, false, nullptr);
+	}
+	WZ_Maps.clear();
+	if (inMemoryMapArchive != nullptr)
+	{
+		debug(LOG_INFO, "Clearing in-memory map archive");
+		clearInMemoryMapFile(inMemoryMapArchive.get());
+	}
+	if (campaignOnly)
+	{
+		return true;
 	}
 	MapFileList realFileNames = listMapFiles();
+	auto debugLoggerInstance = std::make_shared<WzMapLoadDebugLogger>();
 	for (auto &realFileName : realFileNames)
 	{
 		const char * pRealDirStr = PHYSFS_getRealDir(realFileName.platformIndependent.c_str());
@@ -962,22 +1011,36 @@ bool buildMapList()
 		}
 		std::string realFilePathAndName = pRealDirStr + realFileName.platformDependent;
 
-		if (PHYSFS_mount(realFilePathAndName.c_str(), "WZMap", PHYSFS_APPEND) == 0)
+		auto zipReadSource = WzZipIOPHYSFSSourceReadProvider::make(realFileName.platformIndependent);
+		if (!zipReadSource)
 		{
-			debug(LOG_POPUP, "Could not mount %s, because: %s.\nPlease delete or move the file specified.", realFilePathAndName.c_str(), WZ_PHYSFS_getLastError());
-			continue; // skip
+			debug(LOG_ERROR, "Failed to open: %s", realFileName.platformIndependent.c_str());
+			continue;
 		}
 
-		if (!processMap(realFilePathAndName.c_str(), realFileName.platformIndependent.c_str(), "WZMap"))
+		debugLoggerInstance->setLogErrors(true);
+		auto mapZipIO = WzMapZipIO::openZipArchiveReadIOProvider(zipReadSource, debugLoggerInstance.get());
+		if (!mapZipIO)
 		{
-			// Failed to enumerate contents - corrupt map archive
-			debug(LOG_ERROR, "Failed to enumerate - corrupt / invalid map file: %s", realFilePathAndName.c_str());
+			debug(LOG_INFO, "Failed to open archive: %s.\nPlease delete or move the file specified.", realFilePathAndName.c_str());
+			continue;
+		}
+		debugLoggerInstance->setLogErrors(false);
+		auto mapPackage = WzMap::MapPackage::loadPackage("", debugLoggerInstance, mapZipIO);
+		if (!mapPackage)
+		{
+			debug(LOG_INFO, "Failed to load %s.\nPlease delete or move the file specified.", realFilePathAndName.c_str());
+			continue;
 		}
 
-		if (WZ_PHYSFS_unmount(realFilePathAndName.c_str()) == 0)
+		if (!levAddWzMap(mapPackage->levelDetails(), mod_multiplay, realFileName.platformIndependent.c_str()))
 		{
-			debug(LOG_ERROR, "Could not unmount %s, %s", realFilePathAndName.c_str(), WZ_PHYSFS_getLastError());
+			debug(LOG_ERROR, "Corrupt / invalid map file: %s", realFilePathAndName.c_str());
+			continue;
 		}
+
+		auto WZmapInfoResult = CheckInMap(*mapPackage);
+		WZ_Maps.insert(WZMapInfo_Map::value_type(realFileName.platformIndependent, WZmapInfoResult));
 	}
 
 	return true;
@@ -987,7 +1050,7 @@ bool buildMapList()
 // ////////////////////////////////////////////////////////////////////////////
 // Called once on program startup.
 //
-bool systemInitialise(float horizScaleFactor, float vertScaleFactor)
+bool systemInitialise(unsigned int horizScalePercentage, unsigned int vertScalePercentage)
 {
 	if (!widgInitialise())
 	{
@@ -1028,11 +1091,19 @@ bool systemInitialise(float horizScaleFactor, float vertScaleFactor)
 
 	// Initialize the iVis text rendering module
 	wzSceneBegin("Main menu loop");
-	iV_TextInit(horizScaleFactor, vertScaleFactor);
+	iV_TextInit(horizScalePercentage, vertScalePercentage);
 
 	pie_InitRadar();
 
 	readAIs();
+	// Reset config and order if default not found (user messed with config or maybe a mod AI is now missing).
+	const std::string configDefaultAI = defaultSkirmishAI;
+	if (configDefaultAI != getDefaultSkirmishAI())
+	{
+		readAIs();
+	}
+
+	initTerrainShaderType();
 
 	return true;
 }
@@ -1047,6 +1118,8 @@ void systemShutdown()
 	{
 		closeLoadSaveOnShutdown(); // TODO: Ideally this would not be required here (refactor loadsave.cpp / frontend.cpp?)
 	}
+
+	NETclose();
 
 	seqReleaseAll();
 
@@ -1075,7 +1148,7 @@ void systemShutdown()
 	debug(LOG_MAIN, "shutting down CD audio");
 	cdAudio_Close();
 
-	if (audio_Disabled() == false && !audio_Shutdown())
+	if (!audio_Disabled() && !audio_Shutdown())
 	{
 		debug(LOG_FATAL, "Unable to audio_Shutdown() cleanly!");
 		abort();
@@ -1087,10 +1160,13 @@ void systemShutdown()
 	widgShutDown();
 	fpathShutdown();
 	mapShutdown();
+	modelShutdown();
 	debug(LOG_MAIN, "shutting down everything else");
 	pal_ShutDown();		// currently unused stub
 	frameShutDown();	// close screen / SDL / resources / cursors / trig
 	screenShutDown();
+	shutdownLobbyBrowserFetches();
+	netplayShutDown();	// MUST come after widgShutDown (as widget screens might have connections, etc)
 	gfx_api::context::get().shutdown();
 	cleanSearchPath();	// clean PHYSFS search paths
 	debug_exit();		// cleanup debug routines
@@ -1106,6 +1182,8 @@ void systemShutdown()
 
 bool frontendInitialise(const char *ResourceFile)
 {
+	frontendIsShuttingDown();
+
 	debug(LOG_WZ, "== Initializing frontend == : %s", ResourceFile);
 
 	if (!InitialiseGlobals())				// Initialise all globals and statics everywhere.
@@ -1201,9 +1279,12 @@ bool frontendShutdown()
 		closeLoadSaveOnShutdown(); // TODO: Ideally this would not be required here (refactor loadsave.cpp / frontend.cpp?)
 	}
 	interfaceShutDown();
+	shutdownGameGuide();
 
 	//do this before shutting down the iV library
 	resReleaseAllData();
+	FrontImages = nullptr;
+	frontendIsShuttingDown();
 
 	if (!objShutdown())
 	{
@@ -1275,6 +1356,11 @@ bool stageOneInitialise()
 		return false;
 	}
 
+	if (!formationInitialise())		// Initialise the formation system
+	{
+		return false;
+	}
+
 	// initialise the visibility stuff
 	if (!visInitialise())
 	{
@@ -1299,6 +1385,8 @@ bool stageOneInitialise()
 	transitionInit();
 	resetScroll();
 
+	strategyPlansInit();
+
 	return true;
 }
 
@@ -1315,10 +1403,12 @@ bool stageOneShutDown()
 
 	pie_FreeShaders();
 
-	if (audio_Disabled() == false)
+	if (!audio_Disabled())
 	{
 		sound_CheckAllUnloaded();
 	}
+
+	shutdownGameGuide();
 
 	proj_Shutdown();
 
@@ -1335,6 +1425,8 @@ bool stageOneShutDown()
 	}
 
 	grpShutDown();
+
+	formationShutDown();
 
 	ResearchRelease();
 
@@ -1354,11 +1446,32 @@ bool stageOneShutDown()
 	modelShutdown();
 	pie_TexShutDown();
 
+	bool needsLevReload = (hasOverrideMods() || hasCampaignMods()) && (game.type == LEVEL_TYPE::CAMPAIGN);
+	clearOverrideMods();
+	clearCampaignMods();
+	clearCamTweakOptions();
+
 	// Use mod_multiplay as the default (campaign might have set it to mod_singleplayer)
 	rebuildSearchPath(mod_multiplay, true);
+
+	if (needsLevReload)
+	{
+		// Clear & reload level list
+		levShutDown();
+		levInitialise();
+		pal_Init(); // Update palettes.
+		if (!buildMapList(false))
+		{
+			debug(LOG_FATAL, "Failed to rebuild map / level list?");
+		}
+	}
+
+	clearSpecialInMemoryMap();
+
 	pie_TexInit(); // restart it
 
 	initMiscVars();
+	reinitFactionsMapping();
 	wzSceneEnd("Main game loop");
 	wzSceneBegin("Main menu loop");
 
@@ -1450,7 +1563,7 @@ bool stageTwoInitialise()
 		{
 			NETinitQueue(NETgameQueue(i));
 
-			if (!myResponsibility(i))
+			if (!myResponsibility(i) || !NetPlay.bComms)
 			{
 				NETsetNoSendOverNetwork(NETgameQueue(i));
 			}
@@ -1479,6 +1592,8 @@ bool stageTwoShutDown()
 {
 	debug(LOG_WZ, "== stageTwoShutDown ==");
 
+	shutdown3DView_FullReset();
+
 	fpathShutdown();
 
 	cdAudio_Stop();
@@ -1498,12 +1613,6 @@ bool stageTwoShutDown()
 		return false;
 	}
 
-
-	if (!ShutdownRadar())
-	{
-		return false;
-	}
-
 	interfaceShutDown();
 
 	cmdDroidShutDown();
@@ -1516,9 +1625,59 @@ bool stageTwoShutDown()
 		return false;
 	}
 
-	shutdown3DView();
+	clearCampaignName();
 
 	return true;
+}
+
+static void displayLoadingErrors()
+{
+	std::vector<std::string> loadingErrors;
+
+	// warn the user if a mod might have corrupted models / files
+	auto modelLoadingErrorCount = getModelLoadingErrorCount();
+	if (modelLoadingErrorCount > 0)
+	{
+		debug(LOG_INFO, "Failure to load %zu game model(s) - please remove any outdated or broken mods", modelLoadingErrorCount);
+		loadingErrors.push_back(astringf(_("Failure to load %zu game model(s)"), modelLoadingErrorCount));
+	}
+	auto modelTextureLoadingFailures = getModelTextureLoadingFailuresCount();
+	if (modelTextureLoadingFailures > 0)
+	{
+		debug(LOG_INFO, "Failed to load textures for %zu models - please remove any outdated or broken mods", modelTextureLoadingFailures);
+		loadingErrors.push_back(astringf(_("Failure to load textures for %zu model(s)"), modelTextureLoadingFailures));
+	}
+	auto statModelLoadingFailures = getStatModelLoadingFailures();
+	if (statModelLoadingFailures > 0)
+	{
+		debug(LOG_INFO, "Failed to load model for %zu stats entries - please remove any outdated or broken mods", statModelLoadingFailures);
+		loadingErrors.push_back(astringf(_("Failure to load model for %zu stat(s)"), statModelLoadingFailures));
+	}
+
+	if (!loadingErrors.empty())
+	{
+		std::string modelErrorDescription = _("Warzone 2100 encountered error(s) loading game data:");
+		for (const auto& error : loadingErrors)
+		{
+			modelErrorDescription += "\n";
+			modelErrorDescription += "- ";
+			modelErrorDescription += error;
+		}
+		modelErrorDescription += "\n\n";
+		if (!getLoadedMods().empty())
+		{
+			modelErrorDescription += _("Please try removing any new mods - they may have issues or be incompatible with this version.");
+			modelErrorDescription += "\n\n";
+			modelErrorDescription += _("Loaded mod(s):");
+			modelErrorDescription += "\n";
+			modelErrorDescription += std::string("- ") + getModList();
+		}
+		else
+		{
+			modelErrorDescription += _("Base game files may be corrupt or outdated - please try reinstalling the game.");
+		}
+		wzDisplayDialog(Dialog_Error, _("Error Loading Game Data"), modelErrorDescription.c_str());
+	}
 }
 
 bool stageThreeInitialise()
@@ -1528,6 +1687,17 @@ bool stageThreeInitialise()
 	debug(LOG_WZ, "== stageThreeInitialise ==");
 
 	loopMissionState = LMS_NORMAL;
+
+	// preload model textures for current tileset
+	size_t modelTilesetIdx = static_cast<size_t>(currentMapTileset);
+	modelUpdateTilesetIdx(modelTilesetIdx);
+	enumerateLoadedModels([](const std::string &modelName, iIMDBaseShape &s){
+		for (const iIMDShape *pDisplayShape = s.displayModel(); pDisplayShape != nullptr; pDisplayShape = pDisplayShape->next.get())
+		{
+			pDisplayShape->getTextures();
+		}
+	});
+	resDoResLoadCallback();		// do callback.
 
 	if (!InitRadar()) 	// After resLoad cause it needs the game palette initialised.
 	{
@@ -1545,6 +1715,7 @@ bool stageThreeInitialise()
 	effectResetUpdates();
 	initLighting(0, 0, mapWidth, mapHeight);
 	pie_InitLighting();
+	getCurrentLightmapData().reset(mapWidth, mapHeight);
 
 	if (fromSave)
 	{
@@ -1589,6 +1760,8 @@ bool stageThreeInitialise()
 		challengeActive = true;
 	}
 
+	// add radar to interface screen, and resize
+	intAddRadarWidget();
 	resizeRadar();
 
 	setAllPauseStates(false);
@@ -1597,21 +1770,45 @@ bool stageThreeInitialise()
 
 	if (getLevelLoadType() == GTYPE_SAVE_MIDMISSION || getLevelLoadType() == GTYPE_SAVE_START)
 	{
-		triggerEvent(TRIGGER_GAME_LOADED);
+		executeFnAndProcessScriptQueuedRemovals([]() { triggerEvent(TRIGGER_GAME_LOADED); });
 	}
 	else
 	{
+		initNoGoAreas();
+
 		const DebugInputManager& dbgInputManager = gInputManager.debugManager();
 		if (dbgInputManager.debugMappingsAllowed())
 		{
+			Cheated = true;
 			triggerEventCheatMode(true);
+			gInputManager.contexts().set(InputContext::DEBUG_MISC, InputContext::State::ACTIVE);
 		}
-		triggerEvent(TRIGGER_GAME_INIT);
+
+		executeFnAndProcessScriptQueuedRemovals([]() { triggerEvent(TRIGGER_GAME_INIT); });
 		playerBuiltHQ = structureExists(selectedPlayer, REF_HQ, true, false);
 	}
 
 	// Start / randomize in-game music
 	cdAudio_PlayTrack(SONG_INGAME);
+
+	// always start off with a refresh of the groups UI data
+	intGroupsChanged();
+
+	// warn the user if a mod might have corrupted models / files
+	displayLoadingErrors();
+
+	if (bMultiPlayer)
+	{
+		cameraToHome(selectedPlayer, false, fromSave);
+		playerResponding(); // say howdy!
+		if (NetPlay.bComms && !NETisReplay())
+		{
+			multiStartScreenInit();
+		}
+	}
+
+	// Call once again to update counts (if modified by earlier wzapi events)
+	countUpdate(false);
 
 	return true;
 }
@@ -1623,7 +1820,7 @@ bool stageThreeShutDown()
 {
 	debug(LOG_WZ, "== stageThreeShutDown ==");
 
-	setHostLaunch(HostLaunch::Normal);
+	resetHostLaunch();
 
 	removeSpotters();
 
@@ -1647,6 +1844,11 @@ bool stageThreeShutDown()
 	// make sure any button tips are gone.
 	widgReset();
 
+	if (!ShutdownRadar())
+	{
+		debug(LOG_FATAL, "Failed to shutdown radar");
+	}
+
 	audio_StopAll();
 
 	if (bMultiPlayer)
@@ -1661,6 +1863,8 @@ bool stageThreeShutDown()
 	}
 
 	setScriptWinLoseVideo(PLAY_NONE);
+
+	shutdown3DView();
 
 	return true;
 }

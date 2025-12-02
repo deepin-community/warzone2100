@@ -25,11 +25,12 @@
  * load / update / store multiplayer statistics for league tables etc...
  */
 
-#include <3rdparty/json/json.hpp> // Must come before WZ includes
+#include <nlohmann/json.hpp> // Must come before WZ includes
 
 #include "lib/framework/file.h"
 #include "lib/framework/frame.h"
 #include "lib/framework/wzapp.h"
+#include "lib/framework/i18n.h"
 #include "lib/netplay/nettypes.h"
 
 #include "activity.h"
@@ -39,17 +40,22 @@
 #include "multistat.h"
 #include "urlrequest.h"
 #include "stdinreader.h"
+#include "multilobbycommands.h"
 
 #include <utility>
 #include <memory>
 #include <chrono>
 #include <SQLiteCpp/SQLiteCpp.h>
 
-
 // ////////////////////////////////////////////////////////////////////////////
 // STATS STUFF
 // ////////////////////////////////////////////////////////////////////////////
 static PLAYERSTATS playerStats[MAX_CONNECTED_PLAYERS];
+
+static PLAYERSTATS zeroStats;
+static EcKey blindIdentity; // a freshly-generated identity used for the local client in the current blind room
+
+static EcKey hostVerifiedJoinIdentities[MAX_CONNECTED_PLAYERS];
 
 
 // ////////////////////////////////////////////////////////////////////////////
@@ -59,100 +65,209 @@ PLAYERSTATS const &getMultiStats(UDWORD player)
 	return playerStats[player];
 }
 
-static void NETauto(PLAYERSTATS::Autorating &ar)
+bool generateBlindIdentity()
 {
-	NETauto(ar.valid);
-	if (ar.valid)
+	blindIdentity = EcKey::generate();	// Generate new identity
+	ASSERT(!blindIdentity.empty(), "Failed to generate new blind identity");
+	return !blindIdentity.empty();
+}
+
+const EcKey& getLocalSharedIdentity()
+{
+	if (NetPlay.isHost && realSelectedPlayer >= MAX_PLAYER_SLOTS)
 	{
-		NETauto(ar.dummy);
-		NETauto(ar.star);
-		NETauto(ar.medal);
-		NETauto(ar.level);
-		NETauto(ar.elo);
-		NETauto(ar.autohoster);
+		// If spectator host, send real identity
+		return playerStats[realSelectedPlayer].identity;
+	}
+
+	if (game.blindMode != BLIND_MODE::NONE)
+	{
+		// In blind mode, share the blind identity
+		return blindIdentity;
+	}
+	else
+	{
+		// In regular mode, share the actual identity
+		return playerStats[realSelectedPlayer].identity;
 	}
 }
 
-PLAYERSTATS::Autorating::Autorating(nlohmann::json const &json)
+const EcKey& getVerifiedJoinIdentity(UDWORD player)
 {
-	try {
-		dummy = json["dummy"].get<bool>();
-		star[0] = json["star"][0].get<uint8_t>();
-		star[1] = json["star"][1].get<uint8_t>();
-		star[2] = json["star"][2].get<uint8_t>();
-		medal = json["medal"].get<uint8_t>();
-		level = json["level"].get<uint8_t>();
-		elo = json["elo"].get<std::string>();
-		autohoster = json["autohoster"].get<bool>();
-		valid = true;
-	} catch (const std::exception &e) {
-		debug(LOG_WARNING, "Error parsing rating JSON: %s", e.what());
+	ASSERT(player < MAX_CONNECTED_PLAYERS, "Invalid player: %u", player);
+	if (NetPlay.isHost)
+	{
+		return hostVerifiedJoinIdentities[player];
+	}
+	else
+	{
+		if (game.blindMode == BLIND_MODE::NONE && ingame.VerifiedIdentity[player])
+		{
+			return playerStats[player].identity;
+		}
+		else
+		{
+			return hostVerifiedJoinIdentities[player];
+		}
 	}
 }
 
-void lookupRatingAsync(uint32_t playerIndex)
+// In blind games, it returns the verified join identity (if executed on the host, or on all clients after the game has ended)
+// In regular games, it returns the current player identity
+TrueIdentity getTruePlayerIdentity(UDWORD player)
+{
+	if (game.blindMode != BLIND_MODE::NONE)
+	{
+		// In blind games, always output the join identity (since the internal shared identity is a random one)
+		return {hostVerifiedJoinIdentities[player], (!hostVerifiedJoinIdentities[player].empty()) ? true : false};
+	}
+	else
+	{
+		// Otherwise, always return the *current* player identity (which may differ from the identity used to join the game if the player switched to a different profile)
+		return {playerStats[player].identity, ingame.VerifiedIdentity[player]};
+	}
+}
+
+// Should be used when a player identity is to be output (in logs, or otherwise accessible to the user)
+const EcKey& getOutputPlayerIdentity(UDWORD player)
+{
+	return getTruePlayerIdentity(player).identity;
+}
+
+static bool generateSessionKeysWithPlayer(uint32_t playerIndex)
 {
 	if (playerStats[playerIndex].identity.empty())
 	{
-		return;
+		NETclearSessionKeys(playerIndex);
+		return false;
 	}
 
-	auto hash = playerStats[playerIndex].identity.publicHashString();
-	if (hash.empty())
+	// generate session keys
+	auto& localIdentity = getLocalSharedIdentity();
+	try {
+		NETsetSessionKeys(playerIndex, SessionKeys(localIdentity, realSelectedPlayer, playerStats[playerIndex].identity, playerIndex));
+	}
+	catch (const std::invalid_argument&) {
+		NETclearSessionKeys(playerIndex);
+		throw;
+	}
+	return true;
+}
+
+bool swapPlayerMultiStatsLocal(uint32_t playerIndexA, uint32_t playerIndexB)
+{
+	if (playerIndexA >= MAX_CONNECTED_PLAYERS || playerIndexB >= MAX_CONNECTED_PLAYERS)
 	{
-		return;
+		return false;
 	}
+	std::swap(playerStats[playerIndexA], playerStats[playerIndexB]);
+	std::swap(hostVerifiedJoinIdentities[playerIndexA], hostVerifiedJoinIdentities[playerIndexB]);
 
-	std::string url = autoratingUrl(hash);
-	if (url.empty())
+	// NOTE: We can't just swap session keys - we have to re-generate to be sure they are correct
+	// (since client / server determinism can also be based on the playerIdx relative to the realSelectedPlayer - see SessionKeys constructor)
+	if (playerIndexA != realSelectedPlayer && (playerIndexA < MAX_PLAYERS || playerIndexA == NetPlay.hostPlayer))
 	{
-		return;
-	}
-
-	URLDataRequest req;
-	req.url = url;
-	debug(LOG_INFO, "Requesting \"%s\"", req.url.c_str());
-	req.onSuccess = [playerIndex, hash](std::string const &url, HTTPResponseDetails const &response, std::shared_ptr<MemoryStruct> const &data) {
-		long httpStatusCode = response.httpStatusCode();
-		std::string urlCopy = url;
-		if (httpStatusCode != 200 || !data || data->size == 0)
-		{
-			wzAsyncExecOnMainThread([urlCopy, httpStatusCode] {
-				debug(LOG_WARNING, "Failed to retrieve data from \"%s\", got [%ld].", urlCopy.c_str(), httpStatusCode);
-			});
-			return;
+		try {
+			generateSessionKeysWithPlayer(playerIndexA);
 		}
+		catch (const std::invalid_argument& e) {
+			debug(LOG_INFO, "Cannot create session keys: (self: %u), (other: %u, name: \"%s\"), with error: %s", realSelectedPlayer, playerIndexA, getPlayerName(playerIndexA), e.what());
+		}
+	}
+	if (playerIndexB != realSelectedPlayer && (playerIndexB < MAX_PLAYERS || playerIndexB == NetPlay.hostPlayer))
+	{
+		try {
+			generateSessionKeysWithPlayer(playerIndexB);
+		}
+		catch (const std::invalid_argument& e) {
+			debug(LOG_INFO, "Cannot create session keys: (self: %u), (other: %u, name: \"%s\"), with error: %s", realSelectedPlayer, playerIndexB, getPlayerName(playerIndexB), e.what());
+		}
+	}
+	return true;
+}
 
-		std::shared_ptr<MemoryStruct> dataCopy = data;
-		wzAsyncExecOnMainThread([playerIndex, hash, urlCopy, dataCopy] {
-			if (playerStats[playerIndex].identity.publicHashString() != hash)
+static bool sendMultiStatsInternal(uint32_t playerIndex, optional<uint32_t> recipientPlayerIndex = nullopt, bool sendHostVerifiedJoinIdentity = false)
+{
+	ASSERT(NetPlay.isHost || playerIndex == realSelectedPlayer, "Huh?");
+
+	NETQUEUE queue;
+	if (!recipientPlayerIndex.has_value())
+	{
+		queue = NETbroadcastQueue();
+	}
+	else
+	{
+		queue = NETnetQueue(recipientPlayerIndex.value());
+	}
+	// Now send it to all other players
+	auto w = NETbeginEncode(queue, NET_PLAYER_STATS);
+	// Send the ID of the player's stats we're updating
+	NETuint32_t(w, playerIndex);
+
+	PLAYERSTATS* pStatsToSend = &playerStats[playerIndex];
+	if (game.blindMode != BLIND_MODE::NONE)
+	{
+		// In blind mode, always send zeroed stats
+		pStatsToSend = &zeroStats;
+	}
+
+	NETuint32_t(w, pStatsToSend->played);
+	NETuint32_t(w, pStatsToSend->wins);
+	NETuint32_t(w, pStatsToSend->losses);
+	NETuint32_t(w, pStatsToSend->totalKills);
+	NETuint32_t(w, pStatsToSend->totalScore);
+
+	EcKey::Key identityPublicKey;
+	bool isHostVerifiedIdentity = false;
+	// Choose the identity to send
+	if (!sendHostVerifiedJoinIdentity || !NetPlay.isHost)
+	{
+		if (playerIndex == realSelectedPlayer)
+		{
+			// Local client sending its own identity
+			const auto& identity = getLocalSharedIdentity();
+			if (!identity.empty())
 			{
-				debug(LOG_WARNING, "Got data from \"%s\", but player is already gone.", urlCopy.c_str());
-				return;
+				identityPublicKey = identity.toBytes(EcKey::Public);
 			}
-			try {
-				playerStats[playerIndex].autorating = nlohmann::json::parse(dataCopy->memory, dataCopy->memory + dataCopy->size);
-				if (playerStats[playerIndex].autorating.valid)
-				{
-					setMultiStats(playerIndex, playerStats[playerIndex], false);
-				}
+		}
+		else
+		{
+			// Host sending other player details - relay client provided details
+			if (!playerStats[playerIndex].identity.empty())
+			{
+				identityPublicKey = playerStats[playerIndex].identity.toBytes(EcKey::Public);
 			}
-			catch (const std::exception &e) {
-				debug(LOG_WARNING, "JSON document from \"%s\" is invalid: %s", urlCopy.c_str(), e.what());
-			}
-			catch (...) {
-				debug(LOG_FATAL, "Unexpected exception parsing JSON \"%s\"", urlCopy.c_str());
-			}
-		});
-	};
-	req.onFailure = [](std::string const &url, WZ_DECL_UNUSED URLRequestFailureType type, WZ_DECL_UNUSED optional<HTTPResponseDetails> transferDetails) {
-		std::string urlCopy = url;
-		wzAsyncExecOnMainThread([urlCopy] {
-			debug(LOG_WARNING, "Failure fetching \"%s\".", urlCopy.c_str());
-		});
-	};
-	req.maxDownloadSizeLimit = 4096;
-	urlRequestData(req);
+		}
+	}
+	else
+	{
+		// Once game has begun or ended (depending on settings), if we're the host, send the hostVerifiedJoinIdentity
+		ASSERT(NetPlay.isHost && !isBlindPlayerInfoState(), "Not time to send host verified identity yet?");
+		isHostVerifiedIdentity = true;
+		if (!hostVerifiedJoinIdentities[playerIndex].empty())
+		{
+			identityPublicKey = hostVerifiedJoinIdentities[playerIndex].toBytes(EcKey::Public);
+		}
+	}
+
+	NETbool(w, isHostVerifiedIdentity);
+	NETbytes(w, identityPublicKey);
+	NETend(w);
+
+	return true;
+}
+
+bool sendMultiStats(uint32_t playerIndex, optional<uint32_t> recipientPlayerIndex /*= nullopt*/)
+{
+	return sendMultiStatsInternal(playerIndex, recipientPlayerIndex, false);
+}
+
+bool sendMultiStatsHostVerifiedIdentities(uint32_t playerIndex)
+{
+	ASSERT_HOST_ONLY(return false);
+	ASSERT_OR_RETURN(false, !isBlindPlayerInfoState(), "Not time to send host verified identities yet");
+	return sendMultiStatsInternal(playerIndex, nullopt, true);
 }
 
 // ////////////////////////////////////////////////////////////////////////////
@@ -170,89 +285,144 @@ bool setMultiStats(uint32_t playerIndex, PLAYERSTATS plStats, bool bLocal)
 
 	if (!bLocal && (NetPlay.isHost || playerIndex == realSelectedPlayer))
 	{
-		// Now send it to all other players
-		NETbeginEncode(NETbroadcastQueue(), NET_PLAYER_STATS);
-		// Send the ID of the player's stats we're updating
-		NETuint32_t(&playerIndex);
+		sendMultiStats(playerIndex);
 
-		NETauto(playerStats[playerIndex].autorating);
-
-		// Send over the actual stats
-		NETuint32_t(&playerStats[playerIndex].played);
-		NETuint32_t(&playerStats[playerIndex].wins);
-		NETuint32_t(&playerStats[playerIndex].losses);
-		NETuint32_t(&playerStats[playerIndex].totalKills);
-		NETuint32_t(&playerStats[playerIndex].totalScore);
-		NETuint32_t(&playerStats[playerIndex].recentKills);
-		NETuint32_t(&playerStats[playerIndex].recentScore);
-		NETuint64_t(&playerStats[playerIndex].recentPowerLost);
-
-		EcKey::Key identity;
-		if (!playerStats[playerIndex].identity.empty())
+		if (playerIndex == realSelectedPlayer)
 		{
-			identity = playerStats[playerIndex].identity.toBytes(EcKey::Public);
+			// need to clear and re-generate any session keys for communication between us and other players
+			NETclearSessionKeys();
+			auto& localIdentity = getLocalSharedIdentity();
+			if (localIdentity.hasPrivate())
+			{
+				for (uint8_t i = 0; i < MAX_CONNECTED_PLAYERS; ++i)
+				{
+					if (i == realSelectedPlayer) { continue; }
+					if (i >= MAX_PLAYERS && i != NetPlay.hostPlayer)
+					{
+						// Don't bother creating SessionKeys with non-host spectator slots
+						continue;
+					}
+					if (playerStats[i].identity.empty())
+					{
+						continue;
+					}
+					try {
+						NETsetSessionKeys(i, SessionKeys(localIdentity, realSelectedPlayer, playerStats[i].identity, i));
+					}
+					catch (const std::invalid_argument& e) {
+						debug(LOG_INFO, "One or both identities can't be used for session keys (self: %u, other: %u), with error: %s", realSelectedPlayer, i, e.what());
+					}
+				}
+			}
+			else
+			{
+				ASSERT(false, "Local identity is missing key pair?");
+			}
 		}
-		NETbytes(&identity);
-		NETend();
 	}
 
 	return true;
 }
 
-void recvMultiStats(NETQUEUE queue)
+bool clearPlayerMultiStats(uint32_t playerIndex)
 {
-	uint32_t playerIndex;
-
-	NETbeginDecode(queue, NET_PLAYER_STATS);
-	// Retrieve the ID number of the player for which we need to
-	// update the stats
-	NETuint32_t(&playerIndex);
-
-	if (playerIndex >= MAX_CONNECTED_PLAYERS)
+	setMultiStats(playerIndex, PLAYERSTATS(), true); // local only
+	if (NetPlay.isHost)
 	{
-		NETend();
-		return;
+		hostVerifiedJoinIdentities[playerIndex].clear();
+	}
+	return true;
+}
+
+bool sendMultiStatsScoreUpdates(uint32_t playerIndex)
+{
+	if (game.blindMode != BLIND_MODE::NONE)
+	{
+		// No-op if in blind mode
+		return false;
+	}
+	if (NetPlay.isHost || playerIndex == realSelectedPlayer)
+	{
+		return sendMultiStats(playerIndex);
+	}
+	return false;
+}
+
+bool multiStatsSetIdentity(uint32_t playerIndex, const EcKey::Key &identity, bool verifiedFromJoin = false)
+{
+	EcKey::Key prevIdentity;
+
+	if (!playerStats[playerIndex].identity.empty())
+	{
+		prevIdentity = playerStats[playerIndex].identity.toBytes(EcKey::Public);
 	}
 
-
-	if (playerIndex != queue.index && queue.index != NetPlay.hostPlayer)
+	// If game hasn't actually started, process potential identity changes
+	if (!ingame.TimeEveryoneIsInGame.has_value())
 	{
-		HandleBadParam("NET_PLAYER_STATS given incorrect params.", playerIndex, queue.index);
-		NETend();
-		return;
-	}
-
-	NETauto(playerStats[playerIndex].autorating);
-
-	// we don't what to update ourselves, we already know our score (FIXME: rewrite setMultiStats())
-	if (!myResponsibility(playerIndex))
-	{
-		// Retrieve the actual stats
-		NETuint32_t(&playerStats[playerIndex].played);
-		NETuint32_t(&playerStats[playerIndex].wins);
-		NETuint32_t(&playerStats[playerIndex].losses);
-		NETuint32_t(&playerStats[playerIndex].totalKills);
-		NETuint32_t(&playerStats[playerIndex].totalScore);
-		NETuint32_t(&playerStats[playerIndex].recentKills);
-		NETuint32_t(&playerStats[playerIndex].recentScore);
-		NETuint64_t(&playerStats[playerIndex].recentPowerLost);
-
-		EcKey::Key identity;
-		NETbytes(&identity);
-		EcKey::Key prevIdentity;
-		if (!playerStats[playerIndex].identity.empty())
-		{
-			prevIdentity = playerStats[playerIndex].identity.toBytes(EcKey::Public);
-		}
 		playerStats[playerIndex].identity.clear();
 		if (!identity.empty())
 		{
-			playerStats[playerIndex].identity.fromBytes(identity, EcKey::Public);
+			if (!playerStats[playerIndex].identity.fromBytes(identity, EcKey::Public))
+			{
+				debug(LOG_INFO, "Player sent invalid identity: (player: %u, name: \"%s\", IP: %s)", playerIndex, getPlayerName(playerIndex), NetPlay.players[playerIndex].IPtextAddress);
+			}
 		}
-		if (identity != prevIdentity)
+		else
 		{
+			debug(LOG_INFO, "Player sent empty identity: (player: %u, name: \"%s\", IP: %s)", playerIndex, getPlayerName(playerIndex), NetPlay.players[playerIndex].IPtextAddress);
+		}
+		if ((identity != prevIdentity) || identity.empty())
+		{
+			if (GetGameMode() == GS_NORMAL)
+			{
+				debug(LOG_INFO, "Unexpected identity change after NET_FIREUP for: (player: %u, name: \"%s\", IP: %s)", playerIndex, getPlayerName(playerIndex), NetPlay.players[playerIndex].IPtextAddress);
+			}
+
 			ingame.PingTimes[playerIndex] = PING_LIMIT;
-			ingame.VerifiedIdentity[playerIndex] = false;
+
+			if (verifiedFromJoin && !identity.empty())
+			{
+				// Record that the identity has been verified
+				ingame.VerifiedIdentity[playerIndex] = true;
+				if (NetPlay.isHost)
+				{
+					NetPlay.players[playerIndex].isAdmin = identityMatchesAdmin(playerStats[playerIndex].identity);
+					// Do not broadcast player info here, as it's assumed caller will do it
+				}
+
+				// Store the verified join identity
+				hostVerifiedJoinIdentities[playerIndex].fromBytes(identity, EcKey::Public);
+
+				// Do *not* output to stdinterface here - the join event is still being processed
+			}
+			else
+			{
+				ingame.VerifiedIdentity[playerIndex] = false;
+				if (NetPlay.isHost)
+				{
+					// when verified identity is cleared, so is admin status (until new identity is verified)
+					if (NetPlay.players[playerIndex].isAdmin)
+					{
+						NetPlay.players[playerIndex].isAdmin = false;
+						NETBroadcastPlayerInfo(playerIndex);
+					}
+				}
+
+				// Output to stdinterface, if enabled
+				if (!identity.empty())
+				{
+					std::string senderPublicKeyB64 = base64Encode(playerStats[playerIndex].identity.toBytes(EcKey::Public));
+					std::string senderIdentityHash = playerStats[playerIndex].identity.publicHashString();
+					std::string sendername = getPlayerName(playerIndex);
+					std::string senderNameB64 = base64Encode(std::vector<unsigned char>(sendername.begin(), sendername.end()));
+					wz_command_interface_output("WZEVENT: player identity UNVERIFIED: %" PRIu32 " %s %s %s %s\n", playerIndex, senderPublicKeyB64.c_str(), senderIdentityHash.c_str(), senderNameB64.c_str(), NetPlay.players[playerIndex].IPtextAddress);
+				}
+				else
+				{
+					wz_command_interface_output("WZEVENT: player identity EMPTY: %" PRIu32 "\n", playerIndex);
+				}
+			}
 
 			if (!ingame.muteChat[playerIndex])
 			{
@@ -264,18 +434,116 @@ void recvMultiStats(NETQUEUE queue)
 				}
 			}
 
-			// Output to stdinterface, if enabled
-			std::string senderPublicKeyB64 = base64Encode(playerStats[playerIndex].identity.toBytes(EcKey::Public));
-			std::string senderIdentityHash = playerStats[playerIndex].identity.publicHashString();
-			wz_command_interface_output("WZEVENT: player identity UNVERIFIED: %" PRIu32 " %s %s\n", playerIndex, senderPublicKeyB64.c_str(), senderIdentityHash.c_str());
+			if (playerIndex < MAX_PLAYERS || playerIndex == NetPlay.hostPlayer)
+			{
+				if (!playerStats[playerIndex].identity.empty())
+				{
+					// generate session keys
+					try {
+						generateSessionKeysWithPlayer(playerIndex);
+					}
+					catch (const std::invalid_argument& e) {
+						debug(LOG_INFO, "Cannot create session keys: (self: %u), (other: %u, name: \"%s\", IP: %s), with error: %s", realSelectedPlayer, playerIndex, getPlayerName(playerIndex), NetPlay.players[playerIndex].IPtextAddress, e.what());
+					}
+				}
+				else
+				{
+					NETclearSessionKeys(playerIndex);
+				}
+			}
+
+			return true;
 		}
 	}
-	NETend();
-
-	if (NetPlay.isHost && !playerStats[playerIndex].autorating.valid)
+	else
 	{
-		lookupRatingAsync(playerIndex);
+		// Changing an identity should not happen once a game starts
+		if ((identity != prevIdentity) || identity.empty())
+		{
+			if (!ingame.endTime.has_value())
+			{
+				ASSERT(false, "Cannot change identity for player %u after game has started", playerIndex);
+			}
+		}
 	}
+
+	return false;
+}
+
+bool recvMultiStats(NETQUEUE queue)
+{
+	uint32_t playerIndex;
+
+	auto r = NETbeginDecode(queue, NET_PLAYER_STATS);
+	// Retrieve the ID number of the player for which we need to
+	// update the stats
+	NETuint32_t(r, playerIndex);
+
+	if (playerIndex >= MAX_CONNECTED_PLAYERS)
+	{
+		NETend(r);
+		return false;
+	}
+
+
+	if (playerIndex != queue.index && queue.index != NetPlay.hostPlayer)
+	{
+		HandleBadParam("NET_PLAYER_STATS given incorrect params.", playerIndex, queue.index);
+		NETend(r);
+		return false;
+	}
+
+	// we don't what to update ourselves, we already know our score (FIXME: rewrite setMultiStats())
+	if (!myResponsibility(playerIndex))
+	{
+		// Retrieve the actual stats
+		NETuint32_t(r, playerStats[playerIndex].played);
+		NETuint32_t(r, playerStats[playerIndex].wins);
+		NETuint32_t(r, playerStats[playerIndex].losses);
+		NETuint32_t(r, playerStats[playerIndex].totalKills);
+		NETuint32_t(r, playerStats[playerIndex].totalScore);
+
+		EcKey::Key identity;
+		bool isHostVerifiedIdentity = false;
+		NETbool(r, isHostVerifiedIdentity);
+		NETbytes(r, identity);
+		NETend(r);
+
+		if (!isHostVerifiedIdentity)
+		{
+			multiStatsSetIdentity(playerIndex, identity, false);
+		}
+		else
+		{
+			if (queue.index == NetPlay.hostPlayer)
+			{
+				hostVerifiedJoinIdentities[playerIndex].clear();
+				if (!identity.empty() && !hostVerifiedJoinIdentities[playerIndex].fromBytes(identity, EcKey::Public))
+				{
+					debug(LOG_INFO, "Host sent invalid host-verified join identity for: (player: %u, name: \"%s\")", playerIndex, getPlayerName(playerIndex));
+				}
+			}
+		}
+	}
+	else
+	{
+		NETend(r);
+	}
+
+	return true;
+}
+
+void multiStatsSetVerifiedIdentityFromJoin(uint32_t playerIndex, const EcKey::Key &identity)
+{
+	ASSERT_HOST_ONLY(return);
+	ASSERT_OR_RETURN(, playerIndex != NetPlay.hostPlayer, "playerIndex is hostPlayer? (%" PRIu32 ")", NetPlay.hostPlayer);
+	multiStatsSetIdentity(playerIndex, identity, true);
+}
+
+void multiStatsSetVerifiedHostIdentityFromJoin(const EcKey::Key &identity)
+{
+	ASSERT_OR_RETURN(, NetPlay.isHost || NetPlay.isHostAlive, "Unexpected state when called");
+	hostVerifiedJoinIdentities[NetPlay.hostPlayer].fromBytes(identity, EcKey::Public);
 }
 
 // ////////////////////////////////////////////////////////////////////////////
@@ -310,7 +578,10 @@ static bool loadMultiStatsFile(const std::string& fileName, PLAYERSTATS *st, boo
 		free(pFileData);
 		if (identity[0] != '\0')
 		{
-			st->identity.fromBytes(base64Decode(identity), EcKey::Private);
+			if (!st->identity.fromBytes(base64Decode(identity), EcKey::Private))
+			{
+				debug(LOG_INFO, "Failed to load profile identity");
+			}
 		}
 	}
 
@@ -319,6 +590,9 @@ static bool loadMultiStatsFile(const std::string& fileName, PLAYERSTATS *st, boo
 
 bool loadMultiStats(char *sPlayerName, PLAYERSTATS *st)
 {
+	// preserve current player identity (if loaded)
+	EcKey currentIdentity = (st) ? st->identity : EcKey();
+
 	*st = PLAYERSTATS();  // clear in case we don't get to load
 
 	// Prevent an empty player name (where the first byte is a 0x0 terminating char already)
@@ -352,23 +626,36 @@ bool loadMultiStats(char *sPlayerName, PLAYERSTATS *st)
 		}
 	}
 
-	if (st->identity.empty())
+	if (st->identity.empty() || !st->identity.hasPrivate())
 	{
-		st->identity = EcKey::generate();  // Generate new identity.
-		saveMultiStats(sPlayerName, sPlayerName, st);  // Save new identity.
+		if (!currentIdentity.empty())
+		{
+			st->identity = currentIdentity;  	// Preserve existing identity when creating a new profile
+		}
+		else
+		{
+			st->identity = EcKey::generate();	// Generate new identity
+		}
+
+		saveMultiStats(sPlayerName, sPlayerName, st);  // Save new profile
 	}
 
 	// reset recent scores
 	st->recentKills = 0;
+	st->recentDroidsKilled = 0;
+	st->recentDroidsLost = 0;
+	st->recentDroidsBuilt = 0;
+	st->recentStructuresKilled = 0;
+	st->recentStructuresLost = 0;
+	st->recentStructuresBuilt = 0;
 	st->recentScore = 0;
+	st->recentResearchComplete = 0;
 	st->recentPowerLost = 0;
-
-	// clear any skirmish stats.
-	for (size_t size = 0; size < MAX_PLAYERS; size++)
-	{
-		ingame.skScores[size][0] = 0;
-		ingame.skScores[size][1] = 0;
-	}
+	st->recentDroidPowerLost = 0;
+	st->recentStructurePowerLost = 0;
+	st->recentPowerWon = 0;
+	st->recentResearchPerformance = 0;
+	st->recentResearchPotential = 0;
 
 	return true;
 }
@@ -382,6 +669,12 @@ bool saveMultiStats(const char *sFileName, const char *sPlayerName, const PLAYER
 	    return false;
 	}
 	char buffer[1000];
+
+	if (st->identity.empty())
+	{
+		debug(LOG_INFO, "Refusing to save profile with empty identity: %s", sFileName);
+		return false;
+	}
 
 	ssprintf(buffer, "WZ.STA.v3\n%u %u %u %u %u\n%s\n",
 	         st->wins, st->losses, st->totalKills, st->totalScore, st->played, base64Encode(st->identity.toBytes(EcKey::Private)).c_str());
@@ -410,21 +703,16 @@ void updateMultiStatsDamage(UDWORD attacker, UDWORD defender, UDWORD inflicted)
 
 	if (NetPlay.bComms)
 	{
-		// killing and getting killed by scavengers does not influence scores in MP games
-		if (attacker != scavengerSlot() && defender != scavengerSlot())
+		if ((attacker == scavengerSlot()) || (defender == scavengerSlot()))
 		{
-			// FIXME: Why in the world are we using two different structs for stats when we can use only one?
-			playerStats[attacker].totalScore  += 2 * inflicted;
-			playerStats[attacker].recentScore += 2 * inflicted;
-			playerStats[defender].totalScore  -= inflicted;
-			playerStats[defender].recentScore -= inflicted;
+			return; // damaging and getting damaged by scavengers does not influence scores in MP games
 		}
+		playerStats[attacker].totalScore  += 2 * inflicted;
+		playerStats[defender].totalScore  -= inflicted;
 	}
-	else
-	{
-		ingame.skScores[attacker][0] += 2 * inflicted;  // increment skirmish players rough score.
-		ingame.skScores[defender][0] -= inflicted;  // increment skirmish players rough score.
-	}
+
+	playerStats[attacker].recentScore += 2 * inflicted;
+	playerStats[defender].recentScore -= inflicted;
 }
 
 // update games played.
@@ -478,30 +766,96 @@ static inline uint32_t calcObjectCost(const BASE_OBJECT *psObj)
 	return 0;
 }
 
+void incrementMultiStatsResearchPerformance(UDWORD player)
+{
+	if (player >= MAX_PLAYERS)
+	{
+		return;
+	}
+	// printf("Increment performance, player %d was %ld\n", player, playerStats[player].recentResearchPerformance);
+	playerStats[player].recentResearchPerformance += 1;
+}
+
+void incrementMultiStatsResearchPotential(UDWORD player)
+{
+	if (player >= MAX_PLAYERS)
+	{
+		return;
+	}
+	// printf("Increment potential, player %d was %ld\n", player, playerStats[player].recentResearchPotential);
+	playerStats[player].recentResearchPotential += 1;
+}
+
 // update kills
 void updateMultiStatsKills(BASE_OBJECT *psKilled, UDWORD player)
 {
-	if (player < MAX_PLAYERS)
+	if (player >= MAX_PLAYERS)
 	{
-		if (NetPlay.bComms)
+		return;
+	}
+	if (bMultiPlayer)
+	{
+		if (psKilled != nullptr)
 		{
-			// killing scavengers does not count in MP games
-			if (psKilled != nullptr && psKilled->player != scavengerSlot())
+			if (psKilled->player == scavengerSlot())
 			{
-				// FIXME: Why in the world are we using two different structs for stats when we can use only one?
-				++playerStats[player].totalKills;
-				++playerStats[player].recentKills;
-				if (psKilled->player < MAX_PLAYERS)
+				return; // killing scavengers does not count in MP games
+			}
+			if (psKilled->player < MAX_PLAYERS)
+			{
+				uint64_t pwrCost = static_cast<uint64_t>(calcObjectCost(psKilled));
+				playerStats[psKilled->player].recentPowerLost += pwrCost;
+				playerStats[player].recentPowerWon += pwrCost;
+
+				if (isDroid(psKilled))
 				{
-					playerStats[psKilled->player].recentPowerLost += static_cast<uint64_t>(calcObjectCost(psKilled));
+					playerStats[psKilled->player].recentDroidPowerLost += pwrCost;
+					playerStats[psKilled->player].recentDroidsLost++;
+					playerStats[player].recentDroidsKilled++;
+				}
+				else if (isStructure(psKilled))
+				{
+					playerStats[psKilled->player].recentStructurePowerLost += pwrCost;
+					playerStats[psKilled->player].recentStructuresLost++;
+					playerStats[player].recentStructuresKilled++;
 				}
 			}
+			if (NetPlay.bComms)
+			{
+				++playerStats[player].totalKills;
+			}
+			++playerStats[player].recentKills;
 		}
-		else
-		{
-			ingame.skScores[player][1]++;
-		}
+		return;
 	}
+	++playerStats[player].recentKills;
+}
+
+void updateMultiStatsBuilt(BASE_OBJECT *psBuilt)
+{
+	if (psBuilt->player >= MAX_PLAYERS)
+	{
+		return;
+	}
+
+	if (isDroid(psBuilt))
+	{
+		playerStats[psBuilt->player].recentDroidsBuilt++;
+	}
+	else if (isStructure(psBuilt))
+	{
+		playerStats[psBuilt->player].recentStructuresBuilt++;
+	}
+}
+
+void updateMultiStatsResearchComplete(RESEARCH *psResearch, UDWORD player)
+{
+	if (player >= MAX_PLAYERS)
+	{
+		return;
+	}
+
+	playerStats[player].recentResearchComplete++;
 }
 
 class KnownPlayersDB {
@@ -523,15 +877,15 @@ public:
 	// Caller is expected to handle thrown exceptions
 	KnownPlayersDB(const std::string& knownPlayersDBPath)
 	{
-		db = std::unique_ptr<SQLite::Database>(new SQLite::Database(knownPlayersDBPath, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE));
+		db = std::make_unique<SQLite::Database>(knownPlayersDBPath, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
 		db->exec("PRAGMA journal_mode=WAL");
 		createKnownPlayersDBTables();
-		query_findPlayerIdentityByName = std::unique_ptr<SQLite::Statement>(new SQLite::Statement(*db, "SELECT local_id, name, pk FROM known_players WHERE name = ?"));
-		query_insertNewKnownPlayer = std::unique_ptr<SQLite::Statement>(new SQLite::Statement(*db, "INSERT OR IGNORE INTO known_players(name, pk) VALUES(?, ?)"));
-		query_updateKnownPlayerKey = std::unique_ptr<SQLite::Statement>(new SQLite::Statement(*db, "UPDATE known_players SET pk = ? WHERE name = ?"));
-		query_findPlayerOptionsByPK = std::unique_ptr<SQLite::Statement>(new SQLite::Statement(*db, "SELECT name, muted, banned FROM player_options WHERE pk = ?"));
-		query_insertNewPlayerOptions = std::unique_ptr<SQLite::Statement>(new SQLite::Statement(*db, "INSERT OR IGNORE INTO player_options(pk, name, muted, banned) VALUES(?, ?, ?, ?)"));
-		query_updatePlayerOptionsMuted = std::unique_ptr<SQLite::Statement>(new SQLite::Statement(*db, "UPDATE player_options SET muted = ? WHERE pk = ? AND name = ?"));
+		query_findPlayerIdentityByName = std::make_unique<SQLite::Statement>(*db, "SELECT local_id, name, pk FROM known_players WHERE name = ?");
+		query_insertNewKnownPlayer = std::make_unique<SQLite::Statement>(*db, "INSERT OR IGNORE INTO known_players(name, pk) VALUES(?, ?)");
+		query_updateKnownPlayerKey = std::make_unique<SQLite::Statement>(*db, "UPDATE known_players SET pk = ? WHERE name = ?");
+		query_findPlayerOptionsByPK = std::make_unique<SQLite::Statement>(*db, "SELECT name, muted, banned FROM player_options WHERE pk = ?");
+		query_insertNewPlayerOptions = std::make_unique<SQLite::Statement>(*db, "INSERT OR IGNORE INTO player_options(pk, name, muted, banned) VALUES(?, ?, ?, ?)");
+		query_updatePlayerOptionsMuted = std::make_unique<SQLite::Statement>(*db, "UPDATE player_options SET muted = ? WHERE pk = ? AND name = ?");
 	}
 
 public:
@@ -673,7 +1027,7 @@ public:
 		// Begin transaction
 		SQLite::Transaction transaction(*db);
 
-		auto mutedTimeValue = mutedTime.has_value() ? mutedTime.value().time_since_epoch().count() : 0;
+		int64_t mutedTimeValue = static_cast<int64_t>(mutedTime.has_value() ? mutedTime.value().time_since_epoch().count() : 0);
 
 		query_insertNewPlayerOptions->bind(1, publicKeyb64);
 		query_insertNewPlayerOptions->bind(2, name);
@@ -756,7 +1110,7 @@ void initKnownPlayers()
 		ASSERT_OR_RETURN(, pWriteDir, "PHYSFS_getWriteDir returned null");
 		std::string knownPlayersDBPath = std::string(pWriteDir) + "/" + "knownPlayers.db";
 		try {
-			knownPlayersDB = std::unique_ptr<KnownPlayersDB>(new KnownPlayersDB(knownPlayersDBPath));
+			knownPlayersDB = std::make_unique<KnownPlayersDB>(knownPlayersDBPath);
 		}
 		catch (std::exception& e) {
 			// error loading SQLite database
@@ -844,17 +1198,22 @@ void storePlayerMuteOption(std::string const &name, EcKey const &key, bool muted
 
 uint32_t getMultiPlayUnitsKilled(uint32_t player)
 {
-	// Let's use the real score for MP games
-	// FIXME: Why in the world are we using two different structs for stats when we can use only one?
-	if (NetPlay.bComms)
-	{
-		return getMultiStats(player).recentKills;
-	}
-	else
-	{
-		// estimated kills
-		return static_cast<uint32_t>(ingame.skScores[player][1]);
-	}
+	return getMultiStats(player).recentKills;
+}
+
+void setMultiPlayUnitsKilled(uint32_t player, uint32_t kills)
+{
+	playerStats[player].recentKills = kills;
+}
+
+uint32_t getMultiPlayRecentScore(uint32_t player)
+{
+	return getMultiStats(player).recentScore;
+}
+
+void setMultiPlayRecentScore(uint32_t player, uint32_t score)
+{
+	playerStats[player].recentScore = score;
 }
 
 uint32_t getSelectedPlayerUnitsKilled()
@@ -866,6 +1225,96 @@ uint32_t getSelectedPlayerUnitsKilled()
 	else
 	{
 		return missionData.unitsKilled;
+	}
+}
+
+void setMultiPlayRecentDroidsKilled(uint32_t player, uint32_t value)
+{
+	playerStats[player].recentDroidsKilled = value;
+}
+
+void setMultiPlayRecentDroidsLost(uint32_t player, uint32_t value)
+{
+	playerStats[player].recentDroidsLost = value;
+}
+
+void setMultiPlayRecentDroidsBuilt(uint32_t player, uint32_t value)
+{
+	playerStats[player].recentDroidsBuilt = value;
+}
+
+void setMultiPlayRecentStructuresKilled(uint32_t player, uint32_t value)
+{
+	playerStats[player].recentStructuresKilled = value;
+}
+
+void setMultiPlayRecentStructuresLost(uint32_t player, uint32_t value)
+{
+	playerStats[player].recentStructuresLost = value;
+}
+
+void setMultiPlayRecentStructuresBuilt(uint32_t player, uint32_t value)
+{
+	playerStats[player].recentStructuresBuilt = value;
+}
+
+void setMultiPlayRecentPowerLost(uint32_t player, uint64_t powerLost)
+{
+	playerStats[player].recentPowerLost = powerLost;
+}
+
+void setMultiPlayRecentDroidPowerLost(uint32_t player, uint64_t powerLost)
+{
+	playerStats[player].recentDroidPowerLost = powerLost;
+}
+
+void setMultiPlayRecentStructurePowerLost(uint32_t player, uint64_t powerLost)
+{
+	playerStats[player].recentStructurePowerLost = powerLost;
+}
+
+void setMultiPlayRecentPowerWon(uint32_t player, uint64_t powerWon)
+{
+	playerStats[player].recentPowerWon = powerWon;
+}
+
+void setMultiPlayRecentResearchComplete(uint32_t player, uint32_t value)
+{
+	playerStats[player].recentResearchComplete = value;
+}
+
+void setMultiPlayRecentResearchPotential(uint32_t player, uint64_t value)
+{
+	playerStats[player].recentResearchPotential = value;
+}
+
+void setMultiPlayRecentResearchPerformance(uint32_t player, uint64_t value)
+{
+	playerStats[player].recentResearchPerformance = value;
+}
+
+void resetRecentScoreData()
+{
+	for (unsigned int i = 0; i < MAX_CONNECTED_PLAYERS; ++i)
+	{
+		playerStats[i].recentKills = 0;
+		playerStats[i].recentDroidsKilled = 0;
+		playerStats[i].recentDroidsLost = 0;
+		playerStats[i].recentDroidsBuilt = 0;
+		playerStats[i].recentStructuresKilled = 0;
+		playerStats[i].recentStructuresLost = 0;
+		playerStats[i].recentStructuresBuilt = 0;
+		playerStats[i].recentScore = 0;
+		playerStats[i].recentResearchComplete = 0;
+		playerStats[i].recentPowerLost = 0;
+		playerStats[i].recentDroidPowerLost = 0;
+		playerStats[i].recentStructurePowerLost = 0;
+		playerStats[i].recentPowerWon = 0;
+		playerStats[i].recentResearchPerformance = 0;
+		playerStats[i].recentResearchPotential = 0;
+		playerStats[i].identity.clear();
+
+		hostVerifiedJoinIdentities[i].clear();
 	}
 }
 
@@ -901,9 +1350,32 @@ inline void to_json(nlohmann::json& j, const PLAYERSTATS& p) {
 	j["totalKills"] = p.totalKills;
 	j["totalScore"] = p.totalScore;
 	j["recentKills"] = p.recentKills;
+	j["recentDroidsKilled"] = p.recentDroidsKilled;
+	j["recentDroidsLost"] = p.recentDroidsLost;
+	j["recentDroidsBuilt"] = p.recentDroidsBuilt;
+	j["recentStructuresKilled"] = p.recentStructuresKilled;
+	j["recentStructuresLost"] = p.recentStructuresLost;
+	j["recentStructuresBuilt"] = p.recentStructuresBuilt;
 	j["recentScore"] = p.recentScore;
+	j["recentResearchComplete"] = p.recentResearchComplete;
 	j["recentPowerLost"] = p.recentPowerLost;
+	j["recentDroidPowerLost"] = p.recentDroidPowerLost;
+	j["recentStructurePowerLost"] = p.recentStructurePowerLost;
+	j["recentPowerWon"] = p.recentPowerWon;
+	j["recentResearchPotential"] = p.recentResearchPotential;
+	j["recentResearchPerformance"] = p.recentResearchPerformance;
 	j["identity"] = p.identity;
+}
+
+template <typename T>
+optional<T> optGetJSONValue(const nlohmann::json& j, const std::string& key)
+{
+	auto it = j.find(key);
+	if (it == j.end())
+	{
+		return nullopt;
+	}
+	return it->get<T>();
 }
 
 inline void from_json(const nlohmann::json& j, PLAYERSTATS& k) {
@@ -916,6 +1388,19 @@ inline void from_json(const nlohmann::json& j, PLAYERSTATS& k) {
 	k.recentScore = j.at("recentScore").get<uint32_t>();
 	k.recentPowerLost = j.at("recentPowerLost").get<uint64_t>();
 	k.identity = j.at("identity").get<EcKey>();
+	// WZ 4.4.0+:
+	k.recentDroidsKilled = optGetJSONValue<uint32_t>(j, "recentDroidsKilled").value_or(0);
+	k.recentDroidsLost = optGetJSONValue<uint32_t>(j, "recentDroidsLost").value_or(0);
+	k.recentDroidsBuilt = optGetJSONValue<uint32_t>(j, "recentDroidsBuilt").value_or(0);
+	k.recentStructuresKilled = optGetJSONValue<uint32_t>(j, "recentStructuresKilled").value_or(0);
+	k.recentStructuresLost = optGetJSONValue<uint32_t>(j, "recentStructuresLost").value_or(0);
+	k.recentStructuresBuilt = optGetJSONValue<uint32_t>(j, "recentStructuresBuilt").value_or(0);
+	k.recentResearchComplete = optGetJSONValue<uint32_t>(j, "recentResearchComplete").value_or(0);
+	k.recentDroidPowerLost = optGetJSONValue<uint64_t>(j, "recentDroidPowerLost").value_or(0);
+	k.recentStructurePowerLost = optGetJSONValue<uint64_t>(j, "recentStructurePowerLost").value_or(0);
+	k.recentPowerWon = optGetJSONValue<uint64_t>(j, "recentPowerWon").value_or(0);
+	k.recentResearchPotential = optGetJSONValue<uint64_t>(j, "recentResearchPotential").value_or(0);
+	k.recentResearchPerformance = optGetJSONValue<uint64_t>(j, "recentResearchPerformance").value_or(0);
 }
 
 bool saveMultiStatsToJSON(nlohmann::json& json)
@@ -948,11 +1433,27 @@ bool loadMultiStatsFromJSON(const nlohmann::json& json)
 		playerStats[idx] = json.at(idx).get<PLAYERSTATS>();
 	}
 
-	// clear any skirmish stats.
-	for (size_t size = 0; size < MAX_PLAYERS; size++)
+	return true;
+}
+
+bool updateMultiStatsIdentitiesInJSON(nlohmann::json& json, bool useVerifiedJoinIdentity)
+{
+	if (!json.is_array())
 	{
-		ingame.skScores[size][0] = 0;
-		ingame.skScores[size][1] = 0;
+		debug(LOG_ERROR, "Expecting an array");
+		return false;
+	}
+	if (json.size() > MAX_CONNECTED_PLAYERS)
+	{
+		debug(LOG_ERROR, "Array size is too large: %zu", json.size());
+		return false;
+	}
+
+	for (size_t idx = 0; idx < json.size(); idx++)
+	{
+		auto stats = json.at(idx).get<PLAYERSTATS>();
+		stats.identity = (useVerifiedJoinIdentity) ? getVerifiedJoinIdentity(idx) : playerStats[idx].identity;
+		json[idx] = stats;
 	}
 
 	return true;

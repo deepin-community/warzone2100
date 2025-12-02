@@ -3,22 +3,24 @@ Section: games
 Priority: optional
 Maintainer: Debian Games Team <pkg-games-devel@lists.alioth.debian.org>
 Uploaders:
- Paul Wise <pabs@debian.org>,
  Russell Coker <russell@coker.com.au>,
  Christoph Egger <christoph@debian.org>
 Build-Depends:
  asciidoc,
+ asciidoctor,
  bison,
  cmake,
- debhelper (>= 12),
+ debhelper-compat (= 12),
+ dh-exec,
  docbook-xml,
  docbook-xsl,
- flex (>= 2.5.33~),
- flex (>= 2.5.35~) | flex (<< 2.5.34~),
+ flex (>= 2.5.35~),
+ glslc,
+ gpu-basis-universal,
  icoutils,
  libcurl4-gnutls-dev,
  libfontconfig-dev,
- libfreetype6-dev,
+ libfreetype-dev,
  libfribidi-dev,
  libglc-dev,
  libglew-dev,
@@ -26,12 +28,15 @@ Build-Depends:
  libharfbuzz-dev,
  libminiupnpc-dev,
  libopenal-dev,
+ libopus-dev,
  libphysfs-dev,
  libpng-dev,
  libpopt-dev,
+ libprotobuf-dev,
  libsodium-dev,
  libsqlite3-dev,
  libsdl2-dev,
+ libshaderc-dev,
  libssl-dev,
  libtheora-dev,
  libvorbis-dev,
@@ -39,13 +44,14 @@ Build-Depends:
  libxml2-utils,
  libxrandr-dev,
  ninja-build,
- pkg-config,
+ pkgconf,
+ protobuf-compiler,
  unzip,
  xauth,
  xsltproc,
  xvfb,
  zip
-Standards-Version: 4.5.0
+Standards-Version: 4.6.2
 Homepage: http://www.wz2100.net/
 Vcs-Git: https://salsa.debian.org/games-team/warzone2100.git
 Vcs-Browser: https://salsa.debian.org/games-team/warzone2100
@@ -55,6 +61,7 @@ Architecture: any
 Depends:
  warzone2100-data (<= ${source:Version}),
  warzone2100-data (>= ${source:Upstream-Version}),
+ bubblewrap,
  ${misc:Depends},
  ${shlibs:Depends}
 Recommends:

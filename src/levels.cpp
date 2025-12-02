@@ -52,6 +52,7 @@
 #include "qtscript.h"
 #include "wrappers.h"
 #include "activity.h"
+#include <wzmaplib/map_package.h>
 
 #include <unordered_set>
 
@@ -76,7 +77,7 @@ static LEVEL_DATASET	*psBaseData = nullptr;
 static LEVEL_DATASET	*psCurrLevel = nullptr;
 
 // dummy level data for single WRF loads
-static LEVEL_DATASET	sSingleWRF = { LEVEL_TYPE::LDS_COMPLETE, 0, 0, nullptr, mod_clean, {nullptr}, nullptr, nullptr, nullptr, {{0}}};
+static LEVEL_DATASET	sSingleWRF = LEVEL_DATASET();
 
 // return values from the lexer
 char *pLevToken;
@@ -97,6 +98,31 @@ enum LEVELPARSER_STATE
 	LP_GAME,		// game token received
 };
 
+void LEVEL_DATASET::reset()
+{
+	type = static_cast<LEVEL_TYPE>(0);
+	players = 0;
+	game = 0;
+	pName.clear();
+	dataDir = mod_clean;
+	for (auto &apDataFile : apDataFiles)
+	{
+		apDataFile.clear();
+	}
+	psBaseData = nullptr;
+	psChange = nullptr;
+	if (realFileName)
+	{
+		free(realFileName);
+	}
+	realFileName = nullptr;
+	realFileHash.setZero();
+	if (customMountPoint)
+	{
+		free(customMountPoint);
+	}
+	customMountPoint = nullptr;
+}
 
 // initialise the level system
 bool levInitialise()
@@ -115,17 +141,8 @@ SDWORD getLevelLoadType()
 
 static inline void freeLevel(LEVEL_DATASET* toDelete)
 {
-	for (auto &apDataFile : toDelete->apDataFiles)
-	{
-		if (apDataFile != nullptr)
-		{
-			free(apDataFile);
-		}
-	}
-
-	free(toDelete->pName);
-	free(toDelete->realFileName);
-	free(toDelete);
+	toDelete->reset();
+	delete toDelete;
 }
 
 // shutdown the level system
@@ -158,7 +175,7 @@ LEVEL_DATASET *levFindDataSet(char const *name, Sha256 const *hash)
 
 	for (auto psNewLevel : psLevels)
 	{
-		if (psNewLevel->pName && strcmp(psNewLevel->pName, name) == 0)
+		if (!psNewLevel->pName.empty() && strcmp(psNewLevel->pName.c_str(), name) == 0)
 		{
 			if (hash == nullptr || levGetFileHash(psNewLevel) == *hash)
 			{
@@ -263,6 +280,111 @@ Sha256 levGetMapNameHash(char const *mapName)
 	return levGetFileHash(level);
 }
 
+LEVEL_DATASET* levFindBaseTileset(MAP_TILESET tileset)
+{
+	switch (tileset)
+	{
+		case MAP_TILESET::ARIZONA:
+			return levFindDataSet("MULTI_CAM_1");
+		case MAP_TILESET::URBAN:
+			return levFindDataSet("MULTI_CAM_2");
+		case MAP_TILESET::ROCKIES:
+			return levFindDataSet("MULTI_CAM_3");
+	}
+	return nullptr;
+}
+
+bool levParse_JSON(const std::string& mountPoint, const std::string& filename, searchPathMode pathMode, char const *realFileName)
+{
+	WzMapPhysFSIO mapIO(mountPoint);
+	auto levelDetails = WzMap::loadLevelDetails_JSON(filename, mapIO);
+	if (!levelDetails.has_value())
+	{
+		debug(LOG_ERROR, "Level File JSON load error: Failed to load JSON: %s", filename.c_str());
+		return false;
+	}
+
+	return levAddWzMap(levelDetails.value(), pathMode, realFileName);
+}
+
+bool levAddWzMap(const WzMap::LevelDetails& levelDetails, searchPathMode pathMode, char const *realFileName)
+{
+	// start a new level data set
+	LEVEL_DATASET *psDataSet = new LEVEL_DATASET();
+	if (!psDataSet)
+	{
+		debug(LOG_FATAL, "Out of memory");
+		abort();
+		return false;
+	}
+
+	psDataSet->players = 1;
+	psDataSet->game = -1;
+	psDataSet->dataDir = pathMode;
+	psDataSet->realFileName = realFileName != nullptr ? strdup(realFileName) : nullptr;
+	psDataSet->realFileHash.setZero();  // The hash is only calculated on demand; for example, if the map name matches.
+
+	WzMapPhysFSIO mapIO;
+
+	const auto& mapFolderPath = levelDetails.mapFolderPath;
+	std::string customMountPoint;
+	if (mapFolderPath.empty())
+	{
+		// support "flattened" plain maps
+		// must be mounted within the virtual filesystem at the appropriate location (not at the root)
+		if (levelDetails.name.empty())
+		{
+			debug(LOG_ERROR, "Level File map load error: Map has empty name??: %s", (realFileName) ? realFileName : "");
+			delete psDataSet;
+			return false;
+		}
+		switch (levelDetails.type)
+		{
+			case WzMap::MapType::CAMPAIGN:
+			case WzMap::MapType::SAVEGAME:
+				// FUTURE TODO: Support other map types
+				debug(LOG_ERROR, "Level File map load error: Unsupported map type: %d", (int)levelDetails.type);
+				delete psDataSet;
+				return false;
+			case WzMap::MapType::SKIRMISH:
+				customMountPoint = std::string("multiplay/maps/") + levelDetails.name;
+				break;
+		}
+	}
+
+	switch (levelDetails.type)
+	{
+		case WzMap::MapType::CAMPAIGN:
+		case WzMap::MapType::SAVEGAME:
+			// FUTURE TODO: Support other map types
+			debug(LOG_ERROR, "Level File map load error: Unsupported map type: %d", (int)levelDetails.type);
+			delete psDataSet;
+			return false;
+		case WzMap::MapType::SKIRMISH:
+			psDataSet->type = LEVEL_TYPE::SKIRMISH;
+			break;
+	}
+	psDataSet->players = static_cast<SWORD>(levelDetails.players);
+	psDataSet->pName = levelDetails.name;
+	auto gamFilePath = mapIO.pathJoin(mapIO.pathDirName(customMountPoint), levelDetails.gamFilePath());
+	psDataSet->apDataFiles[0] = gamFilePath;
+	psDataSet->game = 0;
+	psDataSet->psBaseData = levFindBaseTileset(levelDetails.tileset);
+	if (psDataSet->psBaseData == nullptr)
+	{
+		debug(LOG_ERROR, "Level File map load error: Failed to find base tileset for: %d", (int)levelDetails.tileset);
+		delete psDataSet;
+		return false;
+	}
+	if (!customMountPoint.empty())
+	{
+		psDataSet->customMountPoint = strdup(customMountPoint.c_str());
+	}
+
+	psLevels.push_back(psDataSet);
+	return true;
+}
+
 // parse a level description data file
 // the ignoreWrf hack is for compatibility with old maps that try to link in various
 // data files that we have removed
@@ -298,21 +420,26 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 		case LTK_MKEEP_LIMBO:
 			if (state == LP_START || state == LP_WAITDATA)
 			{
+				if (psDataSet)
+				{
+					// push the previous level onto the level list
+					psLevels.push_back(psDataSet);
+					psDataSet = nullptr;
+				}
+
 				// start a new level data set
-				psDataSet = (LEVEL_DATASET *)malloc(sizeof(LEVEL_DATASET));
+				psDataSet = new LEVEL_DATASET();
 				if (!psDataSet)
 				{
 					debug(LOG_FATAL, "Out of memory");
 					abort();
 					return false;
 				}
-				memset(psDataSet, 0, sizeof(LEVEL_DATASET));
 				psDataSet->players = 1;
 				psDataSet->game = -1;
 				psDataSet->dataDir = pathMode;
 				psDataSet->realFileName = realFileName != nullptr ? strdup(realFileName) : nullptr;
 				psDataSet->realFileHash.setZero();  // The hash is only calculated on demand; for example, if the map name matches.
-				psLevels.push_back(psDataSet);
 				currData = 0;
 
 				// set the dataset type
@@ -356,6 +483,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			state = LP_LEVEL;
@@ -369,6 +497,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			break;
@@ -380,6 +509,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			break;
@@ -393,6 +523,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 				if (levVal < LEVEL_TYPE::LDS_MULTI_TYPE_START)
 				{
 					lev_error("invalid type number");
+					if (psDataSet) { delete psDataSet; }
 					return false;
 				}
 
@@ -401,6 +532,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			state = LP_LEVELDONE;
@@ -413,6 +545,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			break;
@@ -433,6 +566,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 				   )
 				{
 					lev_error("Missing dataset command");
+					if (psDataSet) { delete psDataSet; }
 					return false;
 				}
 				state = LP_DATA;
@@ -440,6 +574,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			break;
@@ -452,6 +587,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			break;
@@ -466,24 +602,20 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 					if (psFoundData == nullptr)
 					{
 						lev_error("Cannot find full data set for camchange");
+						if (psDataSet) { delete psDataSet; }
 						return false;
 					}
 
 					if (psFoundData->type != LEVEL_TYPE::LDS_CAMSTART)
 					{
 						lev_error("Invalid data set name for cam change");
+						if (psDataSet) { delete psDataSet; }
 						return false;
 					}
 					psFoundData->psChange = psDataSet;
 				}
 				// store the level name
-				psDataSet->pName = strdup(pLevToken);
-				if (psDataSet->pName == nullptr)
-				{
-					debug(LOG_FATAL, "Out of memory!");
-					abort();
-					return false;
-				}
+				psDataSet->pName = pLevToken;
 
 				state = LP_LEVELDONE;
 			}
@@ -495,6 +627,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 				if (psDataSet->psBaseData == nullptr)
 				{
 					lev_error("Unknown dataset");
+					if (psDataSet) { delete psDataSet; }
 					return false;
 				}
 				state = LP_WAITDATA;
@@ -502,6 +635,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			break;
@@ -511,6 +645,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 				if (currData >= LEVEL_MAXFILES)
 				{
 					lev_error("Too many data files");
+					if (psDataSet) { delete psDataSet; }
 					return false;
 				}
 
@@ -526,7 +661,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 				}
 
 				// store the data name
-				psDataSet->apDataFiles[currData] = strdup(pLevToken);
+				psDataSet->apDataFiles[currData] = pLevToken;
 
 				resToLower(pLevToken);
 
@@ -536,6 +671,7 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 			else
 			{
 				lev_error("Syntax Error");
+				if (psDataSet) { delete psDataSet; }
 				return false;
 			}
 			break;
@@ -554,6 +690,12 @@ bool levParse(const char *buffer, size_t size, searchPathMode pathMode, bool ign
 		return false;
 	}
 
+	if (psDataSet)
+	{
+		psLevels.push_back(psDataSet);
+		psDataSet = nullptr;
+	}
+
 	return true;
 }
 
@@ -568,6 +710,8 @@ bool levReleaseMissionData()
 		{
 			return false;
 		}
+
+		resDoResLoadCallback();		// do callback.
 
 		// free up the old data
 		for (int i = LEVEL_MAXFILES - 1; i >= 0; i--)
@@ -594,22 +738,32 @@ bool levReleaseMissionData()
 
 
 // free the currently loaded dataset
-bool levReleaseAll()
+bool levReleaseAll(bool forceOnError)
 {
 	// clear out old effect data first
 	initEffectsSystem();
 
 	// release old data if any was loaded
-	if (psCurrLevel != nullptr)
+	bool didLoadLevel = (psCurrLevel != nullptr);
+	bool didLoadBaseLevel = (psBaseData != nullptr);
+
+	if (didLoadLevel)
 	{
+		resDoResLoadCallback();		// do callback.
+
 		if (!levReleaseMissionData())
 		{
 			debug(LOG_ERROR, "Failed to unload mission data");
 			return false;
 		}
+	}
 
-		// release the game data
-		if (psCurrLevel->psBaseData != nullptr)
+	if (didLoadLevel || didLoadBaseLevel || forceOnError)
+	{
+		resDoResLoadCallback();		// do callback.
+
+		// release the base game data
+		if (psBaseData != nullptr || (psCurrLevel != nullptr && psCurrLevel->psBaseData != nullptr))
 		{
 			if (!stageTwoShutDown())
 			{
@@ -618,20 +772,35 @@ bool levReleaseAll()
 			}
 		}
 
-
-		if (psCurrLevel->psBaseData)
+		if (psBaseData)
 		{
 			for (int i = LEVEL_MAXFILES - 1; i >= 0; i--)
 			{
-				if (psCurrLevel->psBaseData->apDataFiles[i])
+				if (!psBaseData->apDataFiles[i].empty())
 				{
 					resReleaseBlockData(i);
 				}
 			}
 		}
 
-		psCurrLevel = nullptr;
+		if (psCurrLevel && psCurrLevel->psBaseData && psCurrLevel->psBaseData != psBaseData) // can this even happen?
+		{
+			debug(LOG_INFO, "psCurrLevel->psBaseData != psBaseData");
+			for (int i = LEVEL_MAXFILES - 1; i >= 0; i--)
+			{
+				if (!psCurrLevel->psBaseData->apDataFiles[i].empty())
+				{
+					resReleaseBlockData(i);
+				}
+			}
+		}
 
+		psBaseData = nullptr;
+		psCurrLevel = nullptr;
+	}
+
+	if (didLoadLevel || didLoadBaseLevel || forceOnError)
+	{
 		if (!stageOneShutDown())
 		{
 			debug(LOG_ERROR, "Failed stage one shutdown");
@@ -652,13 +821,8 @@ static bool levLoadSingleWRF(const char *name)
 	}
 
 	// create the dummy level data
-	if (sSingleWRF.pName)
-	{
-		free(sSingleWRF.pName);
-	}
-
-	memset(&sSingleWRF, 0, sizeof(LEVEL_DATASET));
-	sSingleWRF.pName = strdup(name);
+	sSingleWRF.reset();
+	sSingleWRF.pName = (name) ? std::string(name) : std::string();
 
 	// load up the WRF
 	if (!stageOneInitialise())
@@ -688,6 +852,15 @@ const char *getLevelName()
 	return currentLevelName;
 }
 
+static GameLoadDetails levConstructGameLoadDetails(LEVEL_DATASET* psNewLevel, SWORD scenarioIndex)
+{
+	if (psNewLevel->realFileName != nullptr)
+	{
+		return GameLoadDetails::makeMapPackageLoad(psNewLevel->realFileName);
+	}
+	return GameLoadDetails::makeLevelFileLoad(psNewLevel->apDataFiles[scenarioIndex]);
+}
+
 // load up the data for a level
 bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYPE saveType)
 {
@@ -713,7 +886,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 		debug(LOG_INFO, "Dataset %s not found - trying to load as WRF", name);
 		return levLoadSingleWRF(name);
 	}
-	debug(LOG_WZ, "** Data set found is %s type %d", psNewLevel->pName, (int)psNewLevel->type);
+	debug(LOG_WZ, "** Data set found is %s type %d", psNewLevel->pName.c_str(), (int)psNewLevel->type);
 
 	/* Keep a copy of the present level name */
 	sstrcpy(currentLevelName, name);
@@ -737,7 +910,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 	// ensure the correct dataset is loaded
 	if (psNewLevel->type == LEVEL_TYPE::LDS_CAMPAIGN)
 	{
-		debug(LOG_ERROR, "Cannot load a campaign dataset (%s)", psNewLevel->pName);
+		debug(LOG_ERROR, "Cannot load a campaign dataset (%s)", psNewLevel->pName.c_str());
 		return false;
 	}
 	else
@@ -768,7 +941,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 		{
 			if (psNewLevel->psBaseData != nullptr)
 			{
-				debug(LOG_WZ, "Setting base dataset to load: %s", psNewLevel->psBaseData->pName);
+				debug(LOG_WZ, "Setting base dataset to load: %s", psNewLevel->psBaseData->pName.c_str());
 			}
 			psBaseData = psNewLevel->psBaseData;
 		}
@@ -779,7 +952,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 		}
 	}
 
-	if (!rebuildSearchPath(psNewLevel->dataDir, true, psNewLevel->realFileName))
+	if (!rebuildSearchPath(psNewLevel->dataDir, true))
 	{
 		debug(LOG_ERROR, "Failed to rebuild search path");
 		return false;
@@ -788,7 +961,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 	// reset the old mission data if necessary
 	if (psCurrLevel != nullptr)
 	{
-		debug(LOG_WZ, "Reseting old mission data");
+		debug(LOG_WZ, "Resetting old mission data");
 		if (!levReleaseMissionData())
 		{
 			debug(LOG_ERROR, "Failed to unload old mission data");
@@ -820,16 +993,16 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 	// load up a base dataset if necessary
 	if (psBaseData != nullptr)
 	{
-		debug(LOG_WZ, "Loading base dataset %s", psBaseData->pName);
+		debug(LOG_WZ, "Loading base dataset %s", psBaseData->pName.c_str());
 		for (int i = 0; i < LEVEL_MAXFILES; i++)
 		{
-			if (psBaseData->apDataFiles[i])
+			if (!psBaseData->apDataFiles[i].empty())
 			{
 				// load the data
-				debug(LOG_WZ, "Loading [directory: %s] %s ...", WZ_PHYSFS_getRealDir_String(psBaseData->apDataFiles[i]).c_str(), psBaseData->apDataFiles[i]);
-				if (!resLoad(psBaseData->apDataFiles[i], i))
+				debug(LOG_WZ, "Loading [directory: %s] %s ...", WZ_PHYSFS_getRealDir_String(psBaseData->apDataFiles[i].c_str()).c_str(), psBaseData->apDataFiles[i].c_str());
+				if (!resLoad(psBaseData->apDataFiles[i].c_str(), i))
 				{
-					debug(LOG_ERROR, "Failed resLoad(%s)!", psBaseData->apDataFiles[i]);
+					debug(LOG_ERROR, "Failed resLoad(%s)!", psBaseData->apDataFiles[i].c_str());
 					return false;
 				}
 			}
@@ -839,18 +1012,29 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 	std::unordered_set<FactionID> enabledNonNormalFactions = getEnabledFactions(true);
 	if (!enabledNonNormalFactions.empty())
 	{
-		enumerateLoadedModels([enabledNonNormalFactions](const std::string &modelName, iIMDShape &){
+		struct FactionModelInfo
+		{
+			WzString factionModel;
+			WzString normalModel;
+		};
+		std::vector<FactionModelInfo> factionModelsToLoad;
+		enumerateLoadedModels([enabledNonNormalFactions, &factionModelsToLoad](const std::string &modelName, iIMDBaseShape &s){
 			for (const auto& faction : enabledNonNormalFactions)
 			{
-				auto factionModel = getFactionModelName(faction, WzString::fromUtf8(modelName));
+				auto wzModelName = WzString::fromUtf8(modelName);
+				auto factionModel = getFactionModelName(faction, wzModelName);
 				if (factionModel.has_value())
 				{
-					iIMDShape *retval = modelGet(factionModel.value());
-					ASSERT(retval != nullptr, "Cannot find the faction PIE model %s (for normal model: %s)",
-						   factionModel.value().toUtf8().c_str(), modelName.c_str());
+					factionModelsToLoad.push_back({factionModel.value(), wzModelName});
 				}
 			}
 		});
+		for (const auto& factionModelInfo : factionModelsToLoad)
+		{
+			iIMDBaseShape *retval = modelGet(factionModelInfo.factionModel);
+			ASSERT(retval != nullptr, "Cannot find the faction PIE model %s (for normal model: %s)",
+				   factionModelInfo.factionModel.toUtf8().c_str(), factionModelInfo.normalModel.toUtf8().c_str());
+		}
 		resDoResLoadCallback();		// do callback.
 	}
 
@@ -892,7 +1076,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 			}
 
 			debug(LOG_NEVER, "Loading savegame: %s", pSaveName);
-			if (!loadGame(pSaveName, false, true, true))
+			if (!loadGame(GameLoadDetails::makeUserSaveGameLoad(pSaveName), false, true))
 			{
 				debug(LOG_ERROR, "Failed loadGame(%s)!", pSaveName);
 				return false;
@@ -902,7 +1086,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 		if (pSaveName == nullptr || saveType == GTYPE_SAVE_START)
 		{
 			debug(LOG_NEVER, "Start mission - no .gam");
-			if (!startMission((LEVEL_TYPE)psNewLevel->type, nullptr))
+			if (!startMission((LEVEL_TYPE)psNewLevel->type, GameLoadDetails::makeLevelFileLoad("")))
 			{
 				debug(LOG_ERROR, "Failed startMission(%d)!", static_cast<int8_t>(psNewLevel->type));
 				return false;
@@ -925,7 +1109,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 			}
 
 			debug(LOG_NEVER, "loading savegame: %s", pSaveName);
-			if (!loadGame(pSaveName, false, true, true))
+			if (!loadGame(GameLoadDetails::makeUserSaveGameLoad(pSaveName), false, true))
 			{
 				debug(LOG_ERROR, "Failed loadGame(%s)!", pSaveName);
 				return false;
@@ -937,7 +1121,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 
 
 	// load the new data
-	debug(LOG_NEVER, "Loading mission dataset: %s", psNewLevel->pName);
+	debug(LOG_NEVER, "Loading mission dataset: %s", psNewLevel->pName.c_str());
 	for (int i = 0; i < LEVEL_MAXFILES; i++)
 	{
 		if (psNewLevel->game == i)
@@ -970,7 +1154,7 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 				}
 
 				debug(LOG_NEVER, "Loading save game %s", pSaveName);
-				if (!loadGame(pSaveName, false, true, true))
+				if (!loadGame(GameLoadDetails::makeUserSaveGameLoad(pSaveName), false, true))
 				{
 					debug(LOG_ERROR, "Failed loadGame(%s)!", pSaveName);
 					return false;
@@ -980,96 +1164,96 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 			if (pSaveName == nullptr || saveType == GTYPE_SAVE_START)
 			{
 				// load the game
-				debug(LOG_WZ, "Loading scenario file %s", psNewLevel->apDataFiles[i]);
+				debug(LOG_WZ, "Loading scenario file %s", psNewLevel->apDataFiles[i].c_str());
 				switch (psNewLevel->type)
 				{
 				case LEVEL_TYPE::LDS_COMPLETE:
 				case LEVEL_TYPE::LDS_CAMSTART:
 					debug(LOG_WZ, "LDS_COMPLETE / LDS_CAMSTART");
-					if (!startMission(LEVEL_TYPE::LDS_CAMSTART, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_CAMSTART, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_CAMSTART), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_CAMSTART), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 				case LEVEL_TYPE::LDS_BETWEEN:
 					debug(LOG_WZ, "LDS_BETWEEN");
-					if (!startMission(LEVEL_TYPE::LDS_BETWEEN, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_BETWEEN, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_BETWEEN), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_BETWEEN), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 
 				case LEVEL_TYPE::LDS_MKEEP:
 					debug(LOG_WZ, "LDS_MKEEP");
-					if (!startMission(LEVEL_TYPE::LDS_MKEEP, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_MKEEP, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_MKEEP), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_MKEEP), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 				case LEVEL_TYPE::LDS_CAMCHANGE:
 					debug(LOG_WZ, "LDS_CAMCHANGE");
-					if (!startMission(LEVEL_TYPE::LDS_CAMCHANGE, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_CAMCHANGE, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_CAMCHANGE), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_CAMCHANGE), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 
 				case LEVEL_TYPE::LDS_EXPAND:
 					debug(LOG_WZ, "LDS_EXPAND");
-					if (!startMission(LEVEL_TYPE::LDS_EXPAND, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_EXPAND, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_EXPAND), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_EXPAND), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 				case LEVEL_TYPE::LDS_EXPAND_LIMBO:
 					debug(LOG_WZ, "LDS_LIMBO");
-					if (!startMission(LEVEL_TYPE::LDS_EXPAND_LIMBO, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_EXPAND_LIMBO, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_EXPAND_LIMBO), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_EXPAND_LIMBO), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 
 				case LEVEL_TYPE::LDS_MCLEAR:
 					debug(LOG_WZ, "LDS_MCLEAR");
-					if (!startMission(LEVEL_TYPE::LDS_MCLEAR, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_MCLEAR, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_MCLEAR), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_MCLEAR), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 				case LEVEL_TYPE::LDS_MKEEP_LIMBO:
 					debug(LOG_WZ, "LDS_MKEEP_LIMBO");
-					if (!startMission(LEVEL_TYPE::LDS_MKEEP_LIMBO, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_MKEEP_LIMBO, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_MKEEP_LIMBO), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s)!", static_cast<int8_t>(LEVEL_TYPE::LDS_MKEEP_LIMBO), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 				default:
 					ASSERT(psNewLevel->type >= LEVEL_TYPE::LDS_MULTI_TYPE_START, "Unexpected mission type");
 					debug(LOG_WZ, "default (MULTIPLAYER)");
-					if (!startMission(LEVEL_TYPE::LDS_CAMSTART, psNewLevel->apDataFiles[i]))
+					if (!startMission(LEVEL_TYPE::LDS_CAMSTART, levConstructGameLoadDetails(psNewLevel, i)))
 					{
-						debug(LOG_ERROR, "Failed startMission(%d, %s) (default)!", static_cast<int8_t>(LEVEL_TYPE::LDS_CAMSTART), psNewLevel->apDataFiles[i]);
+						debug(LOG_ERROR, "Failed startMission(%d, %s) (default)!", static_cast<int8_t>(LEVEL_TYPE::LDS_CAMSTART), psNewLevel->apDataFiles[i].c_str());
 						return false;
 					}
 					break;
 				}
 			}
 		}
-		else if (psNewLevel->apDataFiles[i])
+		else if (!psNewLevel->apDataFiles[i].empty())
 		{
 			// load the data
-			debug(LOG_WZ, "Loading %s", psNewLevel->apDataFiles[i]);
-			if (!resLoad(psNewLevel->apDataFiles[i], i + CURRENT_DATAID))
+			debug(LOG_WZ, "Loading %s", psNewLevel->apDataFiles[i].c_str());
+			if (!resLoad(psNewLevel->apDataFiles[i].c_str(), i + CURRENT_DATAID))
 			{
-				debug(LOG_ERROR, "Failed resLoad(%s, %d) (default)!", psNewLevel->apDataFiles[i], i + CURRENT_DATAID);
+				debug(LOG_ERROR, "Failed resLoad(%s, %d) (default)!", psNewLevel->apDataFiles[i].c_str(), i + CURRENT_DATAID);
 				return false;
 			}
 		}
@@ -1124,17 +1308,17 @@ bool levLoadData(char const *name, Sha256 const *hash, char *pSaveName, GAME_TYP
 	// Copy this info to be used by the crash handler for the dump file
 	char buf[256];
 
-	ssprintf(buf, "Current Level/map is %s", psCurrLevel->pName);
+	ssprintf(buf, "Current Level/map is %s", psCurrLevel->pName.c_str());
 	addDumpInfo(buf);
 
-	if (autogame_enabled())
+	if (autogame_enabled() && getHostLaunch() != HostLaunch::LoadReplay)
 	{
 		gameTimeSetMod(Rational(500));
 		if (getHostLaunch() != HostLaunch::Skirmish) // tests will specify the AI manually
 		{
 			if (selectedPlayer < MAX_PLAYERS && !NetPlay.players[selectedPlayer].isSpectator)
 			{
-				jsAutogameSpecific("multiplay/skirmish/semperfi.js", selectedPlayer);
+				jsAutogameSpecific("multiplay/skirmish/semperfi.js", selectedPlayer, AIDifficulty::DEFAULT);
 			}
 			else
 			{
@@ -1152,11 +1336,7 @@ std::string mapNameWithoutTechlevel(const char *mapName)
 {
 	ASSERT_OR_RETURN("", mapName != nullptr, "null mapName provided");
 	std::string result(mapName);
-	size_t len = result.length();
-	if (len > 2 && result[len - 3] == '-' && result[len - 2] == 'T' && isdigit(result[len - 1]))
-	{
-		result.resize(len - 3);
-	}
+	WzMap::trimTechLevelFromMapName(result);
 	return result;
 }
 
@@ -1196,17 +1376,17 @@ LEVEL_LIST enumerateMultiMaps(int camToUse, int numPlayers)
 		{
 			if ((lev->type == LEVEL_TYPE::SKIRMISH || lev->type == LEVEL_TYPE::MULTI_SKIRMISH2 || lev->type == LEVEL_TYPE::MULTI_SKIRMISH3 || lev->type == LEVEL_TYPE::MULTI_SKIRMISH4)
 			    && (numPlayers == 0 || numPlayers == lev->players)
-			    && lev->pName)
+			    && !lev->pName.empty())
 			{
 				bool already_added = false;
 				for (auto map : list)
 				{
-					if (!map->pName)
+					if (map->pName.empty())
 					{
 						continue;
 					}
-					std::string levelBaseName = mapNameWithoutTechlevel(lev->pName);
-					std::string mapBaseName = mapNameWithoutTechlevel(map->pName);
+					std::string levelBaseName = mapNameWithoutTechlevel(lev->pName.c_str());
+					std::string mapBaseName = mapNameWithoutTechlevel(map->pName.c_str());
 					if (strcmp(levelBaseName.c_str(), mapBaseName.c_str()) == 0)
 					{
 						already_added = true;

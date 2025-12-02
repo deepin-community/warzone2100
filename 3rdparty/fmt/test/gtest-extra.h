@@ -77,8 +77,8 @@ class output_redirect {
   void restore();
 
  public:
-  explicit output_redirect(FILE* file);
-  ~output_redirect() FMT_NOEXCEPT;
+  explicit output_redirect(FILE* file, bool flush = true);
+  ~output_redirect() noexcept;
 
   output_redirect(const output_redirect&) = delete;
   void operator=(const output_redirect&) = delete;
@@ -129,6 +129,7 @@ class suppress_assert {
   ~suppress_assert() {
     _set_invalid_parameter_handler(original_handler_);
     _CrtSetReportMode(_CRT_ASSERT, original_report_mode_);
+    (void)original_report_mode_;
   }
 };
 

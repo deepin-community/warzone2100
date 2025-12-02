@@ -1,0 +1,5 @@
+#!/bin/bash
+set -e
+mkdir -p $HOME/.local/share/warzone2100
+
+exec bwrap --bind $HOME/.local/share/warzone2100 $HOME/.local/share/warzone2100 --bind-try /run/user/$UID/pulse /run/user/$UID/pulse --bind-try /run/user/$UID/wayland-0 /run/user/$UID/wayland-0 --bind-try /run/user/$UID/wayland-0.lock /run/user/$UID/wayland-0.lock --bind-try /run/user/$UID/pipewire-0 /run/user/$UID/pipewire-0 --bind-try /run/user/$UID/pipewire-0.lock /run/user/$UID/pipewire-0.lock --bind-try /run/user/$UID/pipewire-0-manager /run/user/$UID/pipewire-0-manager --bind-try /run/user/$UID/pipewire-0-manager.lock /run/user/$UID/pipewire-0-manager.lock  --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib64 /lib64 --symlink usr/lib /lib --proc /proc --dev /dev --unshare-pid --dev-bind /dev/dri /dev/dri --ro-bind-try $HOME/.pulse $HOME/.pulse --ro-bind-try $XAUTHORITY $XAUTHORITY --ro-bind /sys /sys /usr/games/warzone2100.real

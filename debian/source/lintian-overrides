@@ -1,0 +1,17 @@
+# We aren't building with Discord support and therefore everything under
+# 3rdparty/discord-rpc is not relevant.  If in future we add Discord support we
+# should Build-Depend on rapidjson-dev.
+warzone2100 source: license-problem-json-evil [3rdparty/discord-rpc/thirdparty/rapidjson/license.txt]
+# Windows DLLs in source is annoying but harmless I guess
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/amd64-unicode/INetC.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/amd64-unicode/filecheck.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/amd64-unicode/nsisunz.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/arm64-unicode/INetC.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/arm64-unicode/filecheck.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/arm64-unicode/nsisunz.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/x86-ansi/INetC.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/x86-ansi/filecheck.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/x86-ansi/nsisunz.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/x86-unicode/INetC.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/x86-unicode/filecheck.dll]
+warzone2100 source: source-contains-prebuilt-windows-binary [pkg/nsis/plugins/x86-unicode/nsisunz.dll]

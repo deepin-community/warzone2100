@@ -1,23 +1,26 @@
 #!/usr/bin/make -f
 
 #export DH_VERBOSE=1
-export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all reproducible=-timeless
 export DEB_CPPFLAGS_MAINT_APPEND = -DNDEBUG
 
+# workaround for https://gcc.gnu.org/bugzilla/show_bug.cgi?id=81358
+ifneq (,$(filter $(DEB_HOST_ARCH), armel m68k mipsel powerpc riscv64 sh4))
+    export DEB_LDFLAGS_MAINT_APPEND = -Wl,--no-as-needed -latomic -Wl,--as-needed
+endif
+
 %:
-	dh $@
+	dh $@ -Scmake+ninja -Bdebian/build
 
 override_dh_auto_configure:
 	# Remove embedded code copies so we never use them
 	rm -rf 3rdparty/miniupnpc
 	# Remove generated files so we regenerate them
 	rm -f doc/warzone2100.6
-	rm -rf debian/build
-	mkdir debian/build
-	cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -GNinja -S . -B debian/build
+	dh_auto_configure -- -DCMAKE_BUILD_TYPE=RelWithDebInfo -DWZ_DOWNLOAD_PREBUILT_PACKAGES=off
 
 override_dh_auto_build:
-	(cd po ; ./update-po.sh ; cp -r custom ../debian/build/po )
+	(cd po ; ./scripts/update-po.sh ; cp -r custom ../debian/build/po )
 	cmake --build debian/build
 	# The HTML to PDF converter needs an X server
 	# The default bit depth is too low for the images in the PDF
@@ -45,4 +48,5 @@ override_dh_auto_test:
 	# Do nothing here at the moment to work around a FTBFS
 
 override_dh_clean:
-	rm -rf debian/build po/custom/fromJson.txt debian/warzone2100 debian/warzone2100-data debian/tmp debian/warzone2100-music debian/.debhelper
+	rm -rf debian/build po/custom/fromJson.txt debian/warzone2100 debian/warzone2100-data debian/tmp debian/warzone2100-music debian/.debhelper po/scripts/funcs/__pycache__
+	dh_clean

@@ -68,7 +68,7 @@ bool launchTransporter(DROID *psTransporter);
 have arrived - returns true when there*/
 bool updateTransporter(DROID *psTransporter);
 
-void intUpdateTransCapacity(WIDGET *psWidget, W_CONTEXT *psContext);
+void intUpdateTransCapacity(WIDGET *psWidget, const W_CONTEXT *psContext);
 
 /* Remove the Transporter Launch widget from the screen*/
 void intRemoveTransporterLaunch();
@@ -80,12 +80,6 @@ SDWORD	bobTransporterHeight();
 
 /*This is used to display the transporter button and capacity when at the home base ONLY*/
 bool intAddTransporterLaunch(DROID *psDroid);
-
-/* set current transporter (for script callbacks) */
-void transporterSetScriptCurrent(DROID *psTransporter);
-
-/* get current transporter (for script callbacks) */
-DROID *transporterGetScriptCurrent();
 
 /*called when a Transporter has arrived back at the LZ when sending droids to safety*/
 void resetTransporter();
@@ -99,7 +93,7 @@ void transporterSetLaunchTime(UDWORD time);
 void flashMissionButton(UDWORD buttonID);
 void stopMissionButtonFlash(UDWORD buttonID);
 /*checks the order of the droid to see if its currently flying*/
-bool transporterFlying(DROID *psTransporter);
+bool transporterFlying(const DROID *psTransporter);
 //initialise the flag to indicate the first transporter has arrived - set in startMission()
 void initFirstTransporterFlag();
 
